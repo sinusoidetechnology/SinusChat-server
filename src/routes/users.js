@@ -4,7 +4,7 @@
 
 const { bt } = require("../blocks");
 const { REQUIRE_AUTH_PROOF } = require("../config");
-const { accessKeyMatches, hashAccessKey, sameHex, sha256Hex, uploadHmacHex } = require("../crypto");
+const { accessKeyMatches, hashAccessKey, sameHex, sha256Hex } = require("../crypto");
 const { db } = require("../db");
 const {
   b64ok,
@@ -24,6 +24,7 @@ const {
   strangerLookupAllowed,
 } = require("../common");
 const { scrubLog } = require("../log");
+const { OWN_AVATAR_RE, removeUserAvatar } = require("./files");
 const {
   ANON_DEFAULT_IDLE_SEC,
   anonPending,
@@ -39,8 +40,6 @@ const { forgetPresence, isOnlineNow, presenceOf } = require("./presence");
 const { ensureUserNtfyTopic, forgetPushState, wakeUser } = require("./push");
 const { announceKeyChange, currentKeyOf, dropSignalKeys, signalCapable } = require("./signal");
 
-const USER_AVATAR_RE = /^https:\/\/files\.sinusoide\.pl\/api\/uploads\/avatars\/([0-9a-f]{32}|[0-9a-f]{64})\.(jpg|png|webp|bin)(\?v=\d{1,16})?$/;
-const USER_AVATAR_FILE_RE = /\/uploads\/avatars\/((?:[0-9a-f]{32}|[0-9a-f]{64})\.(?:jpg|png|webp|bin))/;
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_PUBLIC_KEY_CHARS = 128;
 const ACCOUNT_DELETION_DELAY_MS = 14 * DAY_MS;
@@ -69,31 +68,11 @@ function profileFieldsRefusal({ e2ePublicKey, avatarColor }) {
 function cleanUserAvatarUrl(url) {
   if (url === "") return "";
   if (typeof url !== "string") return undefined;
-  return USER_AVATAR_RE.test(url) ? url : undefined;
+  return OWN_AVATAR_RE.test(url) ? url : undefined;
 }
 
-function avatarFileOf(url) {
-  const m = typeof url === "string" ? url.match(USER_AVATAR_FILE_RE) : null;
-  return m ? m[1] : "";
-}
-async function purgeAvatarFile(hash, avatarUrl, mode = "all") {
-  const file = avatarFileOf(avatarUrl);
-  if (mode === "file" && !file) return false;
-  const expires = String(Date.now() + 5 * 60 * 1000);
-  const sig = uploadHmacHex(`purge_avatar|${hash}|${file}|${mode}|${expires}`);
-  try {
-    const res = await fetch("https://files.sinusoide.pl/api/upload.php", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ action: "purge_avatar", account: hash, file, mode, expires, sig }).toString(),
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) console.warn("[AVATAR] kasowanie zdjęcia nieudane: HTTP", res.status);
-    return res.ok;
-  } catch (e) {
-    console.warn("[AVATAR] kasowanie zdjęcia nieudane:", scrubLog(e.message));
-    return false;
-  }
+async function purgeAvatarFile(hash, avatarUrl) {
+  await removeUserAvatar(hash, avatarUrl).catch(() => {});
 }
 
 async function withSavepoint(client, name, work) {
@@ -104,6 +83,19 @@ async function withSavepoint(client, name, work) {
   } catch (_) {
     await client.query(`ROLLBACK TO SAVEPOINT ${name}`);
     return false;
+  }
+}
+
+async function announceGroupMove(oldHash, newHash) {
+  const { rows } = await db.query(
+    `SELECT cp.conversation_id, cp.user_hash
+       FROM conversation_participants cp
+      WHERE cp.conversation_id IN (SELECT conversation_id FROM conversation_participants WHERE user_hash=$1)
+        AND cp.user_hash <> $1`,
+    [newHash],
+  );
+  for (const r of rows) {
+    sendToUser(r.user_hash, { type: "group_member_moved", groupId: r.conversation_id, oldHash, newHash });
   }
 }
 
@@ -130,6 +122,15 @@ async function moveAccount(client, oldHash, newHash) {
       await move("contact_invites", "used_by");
     });
     await withSavepoint(client, "reports", () => move("bug_reports", "user_hash"));
+    await withSavepoint(client, "moves", async () => {
+      await client.query("UPDATE account_moves SET new_hash=$1 WHERE new_hash=$2", [newHash, oldHash]);
+      await client.query(
+        `INSERT INTO account_moves(old_hash, new_hash, moved_at) VALUES ($1,$2,$3)
+           ON CONFLICT (old_hash) DO UPDATE SET new_hash=EXCLUDED.new_hash, moved_at=EXCLUDED.moved_at`,
+        [oldHash, newHash, Date.now()],
+      );
+      await client.query("DELETE FROM account_moves WHERE old_hash=$1", [newHash]);
+    });
     await client.query("COMMIT");
     return true;
   } catch (e) {
@@ -217,7 +218,7 @@ async function deleteUserData(hash) {
     await clearUserReferences(client, hash);
     await remove("DELETE FROM users WHERE email_hash=$1");
     await client.query("COMMIT");
-    purgeAvatarFile(hash, avatarUrl, "all");
+    purgeAvatarFile(hash, avatarUrl);
   } catch (e) {
     try {
       await client.query("ROLLBACK");
@@ -546,11 +547,7 @@ function userRoutes(app) {
     await saveProfileKeyWrap(myHash, profileKeyWrap);
     await saveAccessKey(myHash, accessKey);
 
-    if (clearAvatar) {
-      purgeAvatarFile(myHash, oldAvatar, "all");
-    } else if (newAvatar && avatarFileOf(oldAvatar) && avatarFileOf(oldAvatar) !== avatarFileOf(newAvatar)) {
-      purgeAvatarFile(myHash, oldAvatar, "file");
-    }
+    if (clearAvatar) purgeAvatarFile(myHash, oldAvatar);
     return { ok: true };
   });
 
@@ -599,6 +596,7 @@ function userRoutes(app) {
         oldSocket.close();
       } catch (_) {}
     }
+    announceGroupMove(oldHash, newHash).catch(() => {});
     return { ok: true, token: signToken(newHash, req.auth.deviceId || null), userHash: newHash };
   });
 

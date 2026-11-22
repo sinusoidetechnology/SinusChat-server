@@ -32,7 +32,8 @@ Serwer odpowiada za przekazywanie zaszyfrowanych wiadomości end-to-end (E2EE), 
 - **Komunikacja czasu rzeczywistego (WebSocket):** Natychmiastowe przekazywanie wiadomości, statusów pisania (`typing`), obecności (`presence`) oraz pełnej sygnalizacji połączeń WebRTC (`call_offer`, `call_answer`, `call_ice`, `call_screen` oraz grupowych `gcall_*`).
 - **Grupy i społeczności:** Tworzenie grup i kanałów społecznościowych (do 1000 członków), uprawnienia administracyjne (`perms`), linki zaproszeniowe (`grp_...`), bany grupowe oraz zaszyfrowane awatary.
 - **Konta e-mail i anonimowe:** Uwierzytelnianie z dowodem kryptograficznym (`AUTH_PROOF_SECRET`) lub za pomocą podpisu Ed25519 i wyzwania Proof-of-Work (20 bitów) dla kont anonimowych. Kontrola pojedynczego aktywnego urządzenia (`active_device_id`) i sesje JWT.
-- **Przekaźnik plików (Tor / Privacy Relay):** Wbudowany przekaźnik `/api/files/*` do zewnętrznego serwera plików PHP (`files.sinusoide.pl`), umożliwiający pobieranie/wysyłanie załączników (w tym głosówek), awatarów i modeli tłumaczeń bez bezpośredniego łączenia klienta z serwerem plików (np. przez sieć Tor). Sam serwer API nie zapisuje żadnych plików na dysku.
+- **Pliki:** Załączniki (także głosówki) i zaszyfrowane zdjęcia profilowe oraz grup trzyma sam serwer — na dysku albo w magazynie S3 (`FILES_BACKEND`). Załącznik znika po pobraniu przez wszystkich odbiorców, a nieodebrany po 24 h. Jest limit miejsca i dzienny limit 2 GB na konto.
+- **Przekaźnik logowania (Tor):** `/api/files/auth.php` przekazuje logowanie kodem z maila do `auth.php` na hostingu strony (`RELAY_ORIGIN`), dopisując podpisany adres IP klienta (`RELAY_SECRET`), żeby limity prób liczyły się osobno dla każdej osoby.
 - **Prywatność blokad i obecności:** Blokady w tabeli `blocked_users` są zapisywane jako HMAC (`BLOCK_SECRET`), więc zrzut bazy nie zdradza, kto kogo zablokował. Status obecności widzą tylko osoby znające klucz dostępu danego konta lub należące z nim do wspólnej grupy.
 - **Powiadomienia Push (Wake-up):** Wybudzanie telefonów bez zdradzania treści wiadomości — domyślnie przez **ntfy** (dla urządzeń bez usług Google, np. GrapheneOS) oraz opcjonalnie przez **Firebase Cloud Messaging (FCM)**.
 - **Ochrona przed nadużyciami (Rate Limiting & Budgets):** Limity zapytań HTTP per konto (`600/min`) oraz per IP (`300/min`), budżety transferu dla wiadomości i pakietów Sealed Sender oraz limity zapytań o klucze i wyszukiwarkę.
@@ -62,8 +63,8 @@ Do pełnego działania środowiska produkcyjnego wymagane są:
      > Serwer bezwarunkowo ufa nagłówkowi `X-Real-IP`. Nigdy nie wystawiaj portu serwera bezpośrednio na `0.0.0.0` z pominięciem nginx — pozwoliłoby to na fałszowanie adresów IP i obejście limitów zapytań oraz blokad IP panelu administracyjnego.
 3. **Serwer TURN (`coturn`):**
    - Skonfigurowany z opcją `use-auth-secret` oraz wspólnym sekretem `TURN_SECRET` (do generowania tymczasowych poświadczeń WebRTC metodą HMAC-SHA1).
-4. **Zewnętrzny serwer plików PHP (`auth.php`, `upload.php`):**
-   - Współdzielący z backendem sekrety `AUTH_PROOF_SECRET` oraz `UPLOAD_TOKEN_SECRET`. Domyślny adres (`files.sinusoide.pl`) jest zdefiniowany w `src/routes/media.js`, `src/routes/users.js` i `src/routes/groups.js` — przy własnym wdrożeniu należy go dostosować.
+4. **Logowanie kodem z maila (`auth.php` na hostingu strony):**
+   - Współdzieli z backendem sekrety `AUTH_PROOF_SECRET` (jako `SINUSCHAT_AUTH_SECRET`) oraz `RELAY_SECRET` (jako `SINUSCHAT_RELAY_SECRET`). Adres ustawia `RELAY_ORIGIN`.
 5. **Powiadomienia (opcjonalnie):**
    - Własna instancja **ntfy** (domyślnie używany jest `https://ntfy.sh`) oraz plik konta usługi **Firebase (`fcm.json`)** dla urządzeń korzystających z FCM.
 
@@ -105,7 +106,8 @@ SinusChat-server/
         ├── calls.js           # Poświadczenia TURN (`/api/turn-credentials`), stan i sygnalizacja połączeń 1-na-1 oraz grupowych (`gcall`)
         ├── presence.js        # Statusy aktywności (`heartbeat`, `last_seen_ms`), śledzenie dziennej aktywności kont i grup
         ├── push.js            # Konfiguracja i wysyłka cichych powiadomień budzących przez ntfy oraz Firebase Cloud Messaging (FCM)
-        ├── media.js           # Tokeny wysyłki (`/api/upload-token`) i przekaźnik `/api/files/*` do serwera plików
+        ├── media.js           # Przekaźnik logowania `/api/files/auth.php` do `auth.php` na hostingu strony
+        ├── files.js           # Załączniki, zdjęcia profilowe i grup, limity miejsca, sprzątanie po 24 h
         ├── reports.js         # Przyjmowanie zgłoszeń błędów z aplikacji oraz chroniony panel administracyjny (`/api/reports-admin`)
         └── ws.js              # Serwer WebSocket (`/ws`): autoryzacja sesji, obsługa ramek czasu rzeczywistego, keep-alive (ping/pong)
 ```
@@ -132,7 +134,7 @@ chmod 600 .env
 | `DATABASE_URL`             |  **Tak**  | —                          | Pełny URI połączenia z bazą PostgreSQL, np. `postgres://sinuschat:HASLO@postgres:5432/sinuschat` (w Dockerze) lub `postgres://sinuschat:HASLO@127.0.0.1:5432/sinuschat` (na hoście).                                 |
 | `JWT_SECRET`               |  **Tak**  | —                          | Sekret (min. 32 znaki) do podpisywania i weryfikacji tokenów sesji JWT (HS256, ważność 30 dni).                                                                                                                      |
 | `TURN_SECRET`              |  **Tak**  | —                          | Wspólny sekret z serwerem `coturn` (`use-auth-secret`), używany do wyliczania tymczasowych haseł TURN.                                                                                                               |
-| `UPLOAD_TOKEN_SECRET`      |  **Tak**  | —                          | Wspólny sekret z `upload.php` na serwerze plików: podpisywanie tokenów wysyłki, autoryzacja przekaźnika `/api/files/*`, kasowanie i skracanie nazw awatarów.                                                         |
+| `UPLOAD_TOKEN_SECRET`      |  **Tak**  | —                          | Sekret serwera do nazw plików zdjęć profilowych i do liczników dziennego limitu wysyłanych plików. **Nie zmieniaj go**, bo istniejące zdjęcia profilowe przestaną się wyświetlać. |
 | `AUTH_PROOF_SECRET`        | **Tak\*** | `null`                     | Wspólny sekret z `auth.php` służący do weryfikacji kodów e-mail i dowodów logowania. **Bez tej zmiennej rejestracja i logowanie są całkowicie zablokowane.**                                                         |
 | `REQUIRE_AUTH_PROOF`       |    Nie    | `1`                        | Gdy ustawione na `0`, wyłącza wymóg potwierdzenia kodu e-mail przy rejestracji (wyłącznie do lokalnych testów!).                                                                                                     |
 | `BLOCK_SECRET`             | Zalecana  | `null`                     | Klucz HMAC (min. 32 znaki), którym zapisywane są blokady w `blocked_users`. Przy pierwszym starcie z tą zmienną istniejące jawne blokady są jednorazowo zaszyfrowane. **Raz ustawionego nie wolno zmieniać ani usuwać** — bez niego serwer odmówi startu, a po zmianie straci istniejące blokady. Bez zmiennej blokady leżą w bazie jawnie. |
@@ -143,6 +145,19 @@ chmod 600 .env
 | `FCM_SERVICE_ACCOUNT_FILE` |    Nie    | `""`                       | Ścieżka do pliku JSON konta usługi Firebase. Jeśli pusta, serwer budzi urządzenia wyłącznie przez `ntfy`.                                                                                                            |
 | `REPORTS_ADMIN_KEY`        |    Nie    | `null`                     | Klucz dostępu (min. 24 znaki, przekazywany w nagłówku `x-admin-key`) do panelu administracyjnego zgłoszeń `/api/reports-admin`. Jeśli brak lub za krótki, panel jest wyłączony (same zgłoszenia nadal się zapisują). |
 | `REPORTS_ADMIN_IPS`        |    Nie    | `""`                       | Lista dozwolonych adresów IP (oddzielonych przecinkami) uprawnionych do odpytywania `/api/reports-admin`. Gdy pusta, dostęp chroni sam klucz `REPORTS_ADMIN_KEY`.                                                    |
+| `FILES_BACKEND`            |    Nie    | `disk`                     | Gdzie trafiają nowe załączniki i zdjęcia profilowe: `disk` (dysk serwera) albo `s3` (magazyn zgodny z S3). Zmiana działa po restarcie; stare pliki są dalej czytane z miejsca, w którym leżą, aż wygasną. |
+| `FILES_DIR`                |    Nie    | `/opt/sinuschat/uploads/files` | Katalog plików na dysku. Tu leżą też części dużych plików w trakcie wysyłania, także przy `FILES_BACKEND=s3`. |
+| `FILES_PUBLIC_URL`         |    Nie    | `https://api.sinusoide.pl` | Publiczny adres serwera, z którego aplikacje pobierają zdjęcia profilowe i grup. |
+| `FILES_MAX_GB`             |    Nie    | `25`                       | Ile miejsca mogą zająć załączniki w aktywnym magazynie. Po przekroczeniu serwer odmawia nowych plików (507 `storage_full`). Dla S3 ustaw rozmiar kupionego miejsca, np. `1000`. |
+| `FILES_MIN_FREE_GB`        |    Nie    | `10`                       | Ile wolnego miejsca musi zostać na dysku serwera. Poniżej tej granicy nowe pliki są odrzucane (507 `storage_full`). |
+| `S3_ENDPOINT`              |    Nie    | `""`                     | Adres magazynu S3, np. `https://s3.example.com`. Wymagany przy `FILES_BACKEND=s3`. Zostaw ustawiony po powrocie na `disk`, dopóki w S3 leżą jeszcze pliki. |
+| `S3_REGION`                |    Nie    | `us-east-1`                | Region podawany w podpisie S3. |
+| `S3_BUCKET`                |    Nie    | `""`                     | Nazwa kubełka (bucket). |
+| `S3_ACCESS_KEY`            |    Nie    | `""`                     | Klucz dostępu S3. |
+| `S3_SECRET_KEY`            |    Nie    | `""`                     | Tajny klucz S3. |
+| `S3_PATH_STYLE`            |    Nie    | `1`                        | `1`: adresy `endpoint/bucket/plik`, `0`: adresy `bucket.endpoint/plik`. |
+| `RELAY_ORIGIN`             |    Nie    | `https://sinusoide.pl/api/` | Gdzie leży `auth.php`, do którego przekaźnik `/api/files/auth.php` przesyła logowanie kodem z maila. |
+| `RELAY_SECRET`             | Zalecana  | `UPLOAD_TOKEN_SECRET`      | Wspólny sekret z `auth.php` (`SINUSCHAT_RELAY_SECRET`): podpis prawdziwego adresu IP, który przekaźnik `/api/files/*` dokleja do żądań, żeby limity prób logowania liczyły się osobno dla każdej osoby. Bez niego przekaźnik używa `UPLOAD_TOKEN_SECRET`. |
 
 ### Zmienne specyficzne dla Docker Compose (`docker-compose.yaml`)
 

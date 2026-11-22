@@ -27,6 +27,7 @@ const {
   withoutBlockers,
 } = require("../common");
 const { requireAuth } = require("./auth");
+const { OWN_GROUP_AVATAR_RE, removeGroupAvatar } = require("./files");
 const { gcallDropMember } = require("./calls");
 const { isOnlineNow, touchGroupDay } = require("./presence");
 const { signalCapable } = require("./signal");
@@ -36,9 +37,9 @@ const MAX_GROUP_MEMBERS = 1000;
 const GROUPS_CREATED_HOURLY = 30;
 const MAX_GROUP_NAME_CHARS = 1024;
 const MAX_GROUP_DESCRIPTION_CHARS = 8192;
-const GROUP_PERM_KEYS = ["editSettings", "sendMessages", "addMembers", "callGroup"];
+const GROUP_PERM_KEYS = ["editSettings", "sendMessages", "addMembers", "callGroup", "noticeJoin", "noticeLeave", "noticeEmail", "noticeKey"];
+const MOVES_SHOWN_MS = 30 * 24 * 3600 * 1000;
 const DEFAULT_GROUP_COLOR = "#5288C1";
-const GROUP_AVATAR_RE = /^https:\/\/files\.sinusoide\.pl\/api\/uploads\/group_avatars\/[0-9a-f]{32}\.(jpg|png|webp|bin)(\?v=\d{1,16})?$/;
 const NOT_MEMBER = { error: "Nie jesteś członkiem" };
 const ADMIN_ONLY = { error: "Tylko administrator" };
 const LINK_BROKEN = { error: "Link nie działa", code: "group_invite_invalid" };
@@ -105,7 +106,7 @@ async function findGroupByInvite(code) {
 function cleanGroupAvatarUrl(url) {
   if (url === "") return "";
   if (typeof url !== "string") return undefined;
-  return GROUP_AVATAR_RE.test(url) ? url : undefined;
+  return OWN_GROUP_AVATAR_RE.test(url) ? url : undefined;
 }
 
 function fetchGroup(groupId) {
@@ -203,6 +204,13 @@ function groupRoutes(app) {
       m.signal = signalSet.has(m.user_hash);
     }
 
+    const { rows: moved } = await db
+      .query("SELECT old_hash, new_hash FROM account_moves WHERE new_hash = ANY($1::char(64)[]) AND moved_at > $2", [
+        members.map((m) => m.user_hash),
+        Date.now() - MOVES_SHOWN_MS,
+      ])
+      .catch(() => ({ rows: [] }));
+
     const { invite_code: inviteCode, invite_created_at: _, ...publicGroup } = group;
     return {
       ...publicGroup,
@@ -210,6 +218,7 @@ function groupRoutes(app) {
       has_invite_link: !!inviteCode,
       ...(me.is_admin ? { invite_code: inviteCode || null } : {}),
       members,
+      moved: moved.map((m) => ({ from: m.old_hash, to: m.new_hash })),
       activeCount,
       server_now_ms: Date.now(),
     };
@@ -320,14 +329,19 @@ function groupRoutes(app) {
     if (changesTtl) {
       await db.query("UPDATE groups SET disappearing_ttl_ms=$2 WHERE id=$1", [groupId, disappearingTtlMs]);
     }
+    let merged = perms;
     if (changesPerms) {
-      await db.query("UPDATE groups SET perms=$2 WHERE id=$1", [groupId, JSON.stringify(perms)]);
+      const { rows } = await db.query(
+        "UPDATE groups SET perms = COALESCE(perms, '{}'::jsonb) || $2::jsonb WHERE id=$1 RETURNING perms",
+        [groupId, JSON.stringify(perms)],
+      );
+      if (rows[0]?.perms) merged = typeof rows[0].perms === "string" ? JSON.parse(rows[0].perms) : rows[0].perms;
     }
     sendToAll(await memberHashes(groupId), {
       type: "group_settings_changed",
       groupId,
       disappearingTtlMs: changesTtl ? disappearingTtlMs : undefined,
-      perms: perms || undefined,
+      perms: merged || undefined,
     });
     return { ok: true };
   });
@@ -362,6 +376,7 @@ function groupRoutes(app) {
       return reply.code(403).send({ error: "Nie możesz zmieniać ustawień grupy", code: "group_edit_forbidden" });
     }
 
+    const previousAvatar = avatarUrl !== undefined ? (await fetchGroup(groupId))?.avatar_url : null;
     await db.query(
       `UPDATE groups SET name=COALESCE($2,name), description=COALESCE($3,description),
          avatar_color=COALESCE($4,avatar_color),
@@ -369,6 +384,7 @@ function groupRoutes(app) {
        WHERE id=$1`,
       [groupId, name, description, avatarColor, avatarUrl === undefined ? null : avatarUrl],
     );
+    if (previousAvatar && previousAvatar !== avatarUrl) removeGroupAvatar(previousAvatar).catch(() => {});
 
     sendToAll(await otherMemberHashes(groupId, myHash), {
       type: "group_updated",

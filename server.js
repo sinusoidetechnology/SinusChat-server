@@ -32,12 +32,12 @@
 const { PORT, HOST } = require("./src/config");
 const { buildApp } = require("./src/app");
 const { migrateBlockTags } = require("./src/blocks");
-const { db, ensureSchema, migrateAvatarNames } = require("./src/db");
+const { db, ensureSchema } = require("./src/db");
 const { startJobs } = require("./src/jobs");
 
 const app = buildApp();
 
-const schemaReady = ensureSchema().then(migrateAvatarNames).then(migrateBlockTags);
+const schemaReady = ensureSchema().then(migrateBlockTags);
 startJobs(schemaReady);
 
 schemaReady.finally(() => {

@@ -11,7 +11,8 @@ const { callRoutes } = require("./routes/calls");
 const { conversationRoutes } = require("./routes/conversations");
 const { groupRoutes } = require("./routes/groups");
 const { inviteRoutes } = require("./routes/invites");
-const { filesRelayRoutes, mediaRoutes } = require("./routes/media");
+const { fileRoutes } = require("./routes/files");
+const { authRelayRoutes } = require("./routes/media");
 const { messageRoutes } = require("./routes/messages");
 const { presenceRoutes } = require("./routes/presence");
 const { pushRoutes } = require("./routes/push");
@@ -32,7 +33,6 @@ const API_ROUTERS = [
   presenceRoutes,
   pushRoutes,
   reportRoutes,
-  mediaRoutes,
 ];
 
 const USER_LIMIT_PER_MINUTE = 600;
@@ -93,7 +93,8 @@ function buildApp() {
   });
   for (const routes of API_ROUTERS) app.register(routes);
 
-  app.register(filesRelayRoutes);
+  app.register(fileRoutes);
+  app.register(authRelayRoutes);
   app.register(wsRoutes);
 
   return app;

@@ -7,6 +7,7 @@ const fs = require("fs/promises");
 const { db } = require("./db");
 const { DAY_MS, HOUR_MS } = require("./common");
 const { scrubLog } = require("./log");
+const { cleanupFiles } = require("./routes/files");
 const { purgeOldMessages } = require("./routes/messages");
 const { purgeOldReports } = require("./routes/reports");
 const { purgeInactiveAccounts, purgeScheduledAccounts } = require("./routes/users");
@@ -71,7 +72,17 @@ async function checkDiskSpace() {
   if (freeGB < 5) console.error(`[DISK CRITICAL] Tylko ${freeGB}GB wolnego!`);
 }
 
+async function requeueUnconfirmed() {
+  try {
+    const { rowCount } = await db.query("UPDATE messages SET delivered_at=NULL WHERE delivered_at IS NOT NULL");
+    if (rowCount > 0) console.log("[START] wiadomości bez potwierdzenia wróciły do kolejki:", rowCount);
+  } catch (e) {
+    console.error("[START] kolejka:", scrubLog(e.message));
+  }
+}
+
 function startJobs(schemaReady) {
+  schemaReady.then(requeueUnconfirmed);
   schemaReady.then(purgeOldMessages).then(() => setTimeout(purgeScheduledAccounts, 30_000));
   setTimeout(purgeOldReports, 60 * 1000);
   setInterval(purgeOldMessages, HOUR_MS);
@@ -82,6 +93,9 @@ function startJobs(schemaReady) {
   setInterval(cleanupMessagesAndGroups, HOUR_MS);
   setInterval(purgeDeliveredMessages, DELIVERED_KEEP_MS);
   setInterval(checkDiskSpace, 6 * HOUR_MS);
+  setTimeout(cleanupFiles, 90 * 1000);
+  setInterval(cleanupFiles, 10 * 60 * 1000);
+  setInterval(() => db.query("DELETE FROM account_moves WHERE moved_at < $1", [Date.now() - 60 * DAY_MS]).catch(() => {}), HOUR_MS);
 }
 
 module.exports = { startJobs };

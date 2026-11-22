@@ -32,7 +32,7 @@ const REQUIRE_AUTH_PROOF = process.env.REQUIRE_AUTH_PROOF !== "0";
 const BLOCK_SECRET = process.env.BLOCK_SECRET || null;
 
 const MIN_SECRET_CHARS = 32;
-for (const [name, secret] of Object.entries({ JWT_SECRET, TURN_SECRET, UPLOAD_TOKEN_SECRET, AUTH_PROOF_SECRET, BLOCK_SECRET })) {
+for (const [name, secret] of Object.entries({ JWT_SECRET, TURN_SECRET, UPLOAD_TOKEN_SECRET, AUTH_PROOF_SECRET, BLOCK_SECRET, RELAY_SECRET: process.env.RELAY_SECRET })) {
   if (secret && secret.length < MIN_SECRET_CHARS) {
     console.warn(`[UWAGA] ${name} ma mniej niż ${MIN_SECRET_CHARS} znaki: użyj losowej wartości, np. openssl rand -hex 32.`);
   }
@@ -43,6 +43,46 @@ if (!AUTH_PROOF_SECRET) {
 } else if (!REQUIRE_AUTH_PROOF) {
   console.warn("[UWAGA] REQUIRE_AUTH_PROOF=0 — rejestracja bez dowodu z kodu e-mail jest przyjmowana. " + "Ustaw 1 albo usuń zmienną.");
 }
+
+const GB = 1024 ** 3;
+const FILES = {
+  backend: (process.env.FILES_BACKEND || "disk").trim().toLowerCase(),
+  dir: process.env.FILES_DIR || "/opt/sinuschat/uploads/files",
+  publicUrl: (process.env.FILES_PUBLIC_URL || "https://api.sinusoide.pl").replace(/\/+$/, ""),
+  maxBytes: Number(process.env.FILES_MAX_GB || 25) * GB,
+  minFreeBytes: Number(process.env.FILES_MIN_FREE_GB || 10) * GB,
+  s3: {
+    endpoint: process.env.S3_ENDPOINT || "",
+    region: process.env.S3_REGION || "us-east-1",
+    bucket: process.env.S3_BUCKET || "",
+    accessKey: process.env.S3_ACCESS_KEY || "",
+    secretKey: process.env.S3_SECRET_KEY || "",
+    pathStyle: process.env.S3_PATH_STYLE !== "0",
+  },
+};
+if (!["disk", "s3"].includes(FILES.backend)) {
+  console.error(`[FATAL] FILES_BACKEND musi być "disk" albo "s3", jest "${FILES.backend}" — nie startuję.`);
+  process.exit(1);
+}
+if (FILES.s3.endpoint && !(FILES.s3.bucket && FILES.s3.accessKey && FILES.s3.secretKey)) {
+  console.error("[FATAL] S3_ENDPOINT jest ustawiony, ale brakuje S3_BUCKET, S3_ACCESS_KEY albo S3_SECRET_KEY — nie startuję.");
+  process.exit(1);
+}
+if (FILES.backend === "s3" && !FILES.s3.endpoint) {
+  console.error("[FATAL] FILES_BACKEND=s3 wymaga S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY i S3_SECRET_KEY — nie startuję.");
+  process.exit(1);
+}
+if (!(FILES.maxBytes > 0) || !(FILES.minFreeBytes >= 0)) {
+  console.error("[FATAL] FILES_MAX_GB i FILES_MIN_FREE_GB muszą być liczbami — nie startuję.");
+  process.exit(1);
+}
+
+const RELAY_SECRET = process.env.RELAY_SECRET || UPLOAD_TOKEN_SECRET;
+if (!process.env.RELAY_SECRET) {
+  console.warn("[UWAGA] Brak RELAY_SECRET — przekaźnik podpisuje adresy IP sekretem UPLOAD_TOKEN_SECRET.");
+}
+
+const RELAY_ORIGIN = (process.env.RELAY_ORIGIN || "https://sinusoide.pl/api/").replace(/\/*$/, "/");
 
 const REPORTS_ADMIN_KEY = process.env.REPORTS_ADMIN_KEY || null;
 
@@ -70,4 +110,7 @@ module.exports = {
   BLOCK_SECRET,
   REPORTS_ADMIN_KEY,
   REPORTS_ADMIN_IPS,
+  FILES,
+  RELAY_ORIGIN,
+  RELAY_SECRET,
 };

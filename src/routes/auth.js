@@ -21,9 +21,13 @@ const BOOTED_AT = Date.now();
 function signToken(sub, deviceId) {
   return jwt.sign({ sub, deviceId }, JWT_SECRET, { algorithm: "HS256", expiresIn: "30d" });
 }
+const TOKEN_GRACE_MS = 90 * 24 * 3600 * 1000;
+
 function verifyToken(token) {
   try {
-    return jwt.verify(token, JWT_SECRET, { algorithms: ["HS256"] });
+    const payload = jwt.verify(token, JWT_SECRET, { algorithms: ["HS256"], ignoreExpiration: true });
+    if (!payload || !Number.isFinite(payload.exp) || payload.exp * 1000 + TOKEN_GRACE_MS < Date.now()) return null;
+    return payload;
   } catch (_) {
     return null;
   }
@@ -105,6 +109,10 @@ setInterval(() => {
 }, 60 * 1000);
 
 function authRoutes(app) {
+  app.post("/api/token/refresh", { preHandler: requireAuth, config: perHour(30) }, async (req) => {
+    return { token: signToken(req.auth.sub, req.auth.deviceId) };
+  });
+
   app.post("/api/auth/verify", { config: perMinute(20) }, async (req, reply) => {
     if (!AUTH_PROOF_SECRET) return reply.code(503).send({ success: false, error: "Weryfikacja chwilowo niedostępna" });
 

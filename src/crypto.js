@@ -4,7 +4,7 @@
 
 const crypto = require('crypto')
 
-const { AUTH_PROOF_SECRET, TURN_SECRET, UPLOAD_TOKEN_SECRET } = require('./config')
+const { AUTH_PROOF_SECRET, RELAY_SECRET, TURN_SECRET, UPLOAD_TOKEN_SECRET } = require('./config')
 
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest()
 const sha256Hex = (data) => crypto.createHash('sha256').update(data).digest('hex')
@@ -18,9 +18,12 @@ function proofHmacHex(data) {
   return crypto.createHmac('sha256', AUTH_PROOF_SECRET).update(data).digest('hex')
 }
 
-// HMAC wspólny z upload.php: tokeny wysyłki, przekaźnik, kasowanie i nazwy zdjęć.
 function uploadHmacHex(data) {
   return crypto.createHmac('sha256', UPLOAD_TOKEN_SECRET).update(data).digest('hex')
+}
+
+function relayHmacHex(data) {
+  return crypto.createHmac('sha256', RELAY_SECRET).update(data).digest('hex')
 }
 
 function turnCredential(username) {
@@ -77,6 +80,7 @@ function signRs256(data, privateKey) {
 }
 
 module.exports = {
+  relayHmacHex,
   sha256, sha256Hex, randomHex, randomBase64Url, randomUuid, proofHmacHex, uploadHmacHex,
   turnCredential, sameHex, secretEquals, hashAccessKey, accessKeyMatches, keyFingerprint,
   leadingZeroBits, ed25519Verify, signRs256

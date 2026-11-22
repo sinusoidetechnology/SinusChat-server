@@ -5,7 +5,6 @@
 const pg = require("pg");
 
 const { DB_URL } = require("./config");
-const { uploadHmacHex } = require("./crypto");
 const { scrubLog } = require("./log");
 
 const db = new pg.Pool({
@@ -143,6 +142,28 @@ async function ensureSchema() {
     `CREATE TABLE IF NOT EXISTS server_flags (name varchar(64) PRIMARY KEY)`,
     `ALTER TABLE blocked_users ALTER COLUMN blocked_at DROP DEFAULT`,
     `UPDATE blocked_users SET blocked_at = NULL WHERE blocked_at IS NOT NULL`,
+    `CREATE TABLE IF NOT EXISTS files (
+       id             varchar(32) PRIMARY KEY,
+       backend        varchar(8)  NOT NULL,
+       size           bigint      NOT NULL,
+       auth_hash      char(64)    NOT NULL,
+       downloads_left integer     NOT NULL,
+       acked          text[]      NOT NULL DEFAULT '{}',
+       created_at     bigint      NOT NULL
+     )`,
+    `CREATE INDEX IF NOT EXISTS files_created_idx ON files(created_at)`,
+    `CREATE TABLE IF NOT EXISTS account_moves (
+       old_hash char(64) PRIMARY KEY,
+       new_hash char(64) NOT NULL,
+       moved_at bigint   NOT NULL
+     )`,
+    `CREATE INDEX IF NOT EXISTS account_moves_new_idx ON account_moves(new_hash)`,
+    `CREATE TABLE IF NOT EXISTS file_quota (
+       tag   char(32) NOT NULL,
+       day   integer  NOT NULL,
+       bytes bigint   NOT NULL,
+       PRIMARY KEY (tag, day)
+     )`,
   ];
   let failed = 0;
   for (const sql of stmts) {
@@ -163,21 +184,4 @@ async function ensureSchema() {
   }
 }
 
-async function migrateAvatarNames() {
-  try {
-    const { rows } = await db.query(`SELECT email_hash, avatar_url FROM users WHERE avatar_url ~ '/uploads/avatars/[0-9a-f]{64}[.]'`);
-    let moved = 0;
-    for (const { email_hash, avatar_url } of rows) {
-      const m = String(avatar_url).match(/\/uploads\/avatars\/([0-9a-f]{64})\.(jpg|png|webp)/);
-      if (!m) continue;
-      const base = uploadHmacHex("avatar|" + m[1]).slice(0, 32);
-      await db.query("UPDATE users SET avatar_url=$1 WHERE email_hash=$2", [avatar_url.replace(`${m[1]}.${m[2]}`, `${base}.${m[2]}`), email_hash]);
-      moved++;
-    }
-    if (moved) console.log("[AVATAR] nowe nazwy zdjęć profilowych:", moved);
-  } catch (e) {
-    console.error("[AVATAR] zmiana nazw nieudana:", scrubLog(e.message));
-  }
-}
-
-module.exports = { db, ensureSchema, migrateAvatarNames };
+module.exports = { db, ensureSchema };

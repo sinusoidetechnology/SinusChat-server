@@ -489,7 +489,8 @@ function messageRoutes(app) {
   });
 
   app.post("/api/sealed", { config: perMinute(SEALED_PER_MINUTE) }, async (req, reply) => {
-    const { to, ak, id, payloadB64, ik } = req.body || {};
+    const { ak, id, payloadB64, ik } = req.body || {};
+    let to = req.body?.to;
     if (
       typeof to !== "string" ||
       !isHash(to) ||
@@ -502,7 +503,14 @@ function messageRoutes(app) {
       return reply.code(400).send({ error: "Brak danych" });
     }
 
-    const { rows } = await db.query("SELECT ua_hash, e2e_public_key FROM users WHERE email_hash=$1", [to]);
+    let { rows } = await db.query("SELECT ua_hash, e2e_public_key FROM users WHERE email_hash=$1", [to]);
+    if (!rows.length) {
+      const moved = await db.query("SELECT new_hash FROM account_moves WHERE old_hash=$1", [to]).catch(() => ({ rows: [] }));
+      if (moved.rows[0]?.new_hash) {
+        to = moved.rows[0].new_hash.trim();
+        ({ rows } = await db.query("SELECT ua_hash, e2e_public_key FROM users WHERE email_hash=$1", [to]));
+      }
+    }
     const expectedKey = rows[0]?.ua_hash;
     if (!expectedKey || !sameHex(expectedKey, hashAccessKey(ak))) {
       return reply.code(401).send({ error: "Brak dostępu", code: "no_access" });
