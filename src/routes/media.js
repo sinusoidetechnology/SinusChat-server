@@ -4,7 +4,7 @@
 
 const { RELAY_ORIGIN } = require("../config");
 const { clientIp, perMinute } = require("../common");
-const { relayHmacHex } = require("../crypto");
+const { relayHmacHex, relaySeal, relayOpen, randomBase64Url } = require("../crypto");
 const { scrubLog } = require("../log");
 
 const AUTH_RELAY_PATH = /^\/api\/files\/auth\.php$/;
@@ -12,8 +12,6 @@ const AUTH_RELAY_MAX = 64 * 1024;
 const AUTH_RELAY_SLOTS = 32;
 const AUTH_RELAY_SLOTS_PER_IP = 8;
 const AUTH_RELAY_PER_MINUTE = 120;
-const AUTH_RELAY_HEADERS = ["content-type", "accept"];
-const AUTH_RELAY_REPLY_HEADERS = ["content-type", "cache-control"];
 const AUTH_RELAY_TIMEOUT_MS = 30_000;
 
 let busy = 0;
@@ -45,12 +43,17 @@ function clientTag(req) {
   return `${ip};${exp};${relayHmacHex(`relay|${ip}|${exp}`)}`;
 }
 
-function forwardedHeaders(req) {
-  const headers = { "user-agent": "SinusChat-Relay", "x-sinuschat-client": clientTag(req) };
-  for (const name of AUTH_RELAY_HEADERS) {
-    if (typeof req.headers[name] === "string") headers[name] = req.headers[name];
-  }
-  return headers;
+function sealedRequest(req, query, rid) {
+  const body = req.method === "POST" && Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+  return relaySeal(JSON.stringify({
+    rid,
+    exp: Date.now() + 120_000,
+    client: clientTag(req),
+    method: req.method,
+    query,
+    ct: typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : "",
+    body: body.toString("base64"),
+  }), "sinuschat-relay|req");
 }
 
 async function relayToAuth(req, reply) {
@@ -59,20 +62,29 @@ async function relayToAuth(req, reply) {
   const query = q < 0 ? "" : req.url.slice(q);
   if (!AUTH_RELAY_PATH.test(path)) return failure(reply, 404, "Nie znaleziono");
   try {
-    const res = await fetch(RELAY_ORIGIN + "auth.php" + query, {
-      method: req.method,
-      headers: forwardedHeaders(req),
-      body: req.method === "POST" ? (Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)) : undefined,
+    const rid = randomBase64Url(16);
+    const res = await fetch(RELAY_ORIGIN + "auth.php", {
+      method: "POST",
+      headers: {
+        "user-agent": "SinusChat-Relay",
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+        "x-sinuschat-sealed": "1",
+      },
+      body: sealedRequest(req, query, rid),
       redirect: "manual",
       signal: AbortSignal.timeout(AUTH_RELAY_TIMEOUT_MS),
     });
-    const headers = {};
-    for (const name of AUTH_RELAY_REPLY_HEADERS) {
-      const value = res.headers.get(name);
-      if (value) headers[name] = value;
+    const text = await res.text();
+    if (res.headers.get("x-sinuschat-sealed") !== "1") {
+      console.warn(`[AUTH] przekaźnik: odpowiedź bez szyfrowania (HTTP ${res.status}) — czy na hostingu jest nowy auth.php?`);
+      return failure(reply, 502, "Serwer logowania nie odpowiada");
     }
-    const body = Buffer.from(await res.arrayBuffer());
-    return reply.code(res.status).headers(headers).send(body);
+    const body = relayOpen(text, `sinuschat-relay|res|${rid}`);
+    return reply.code(res.status)
+      .header("content-type", "application/json; charset=utf-8")
+      .header("cache-control", "no-store")
+      .send(body);
   } catch (e) {
     console.warn("[AUTH] przekaźnik:", scrubLog(e.message));
     return failure(reply, 502, "Serwer logowania nie odpowiada");

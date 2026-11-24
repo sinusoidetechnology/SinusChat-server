@@ -26,6 +26,25 @@ function relayHmacHex(data) {
   return crypto.createHmac('sha256', RELAY_SECRET).update(data).digest('hex')
 }
 
+const RELAY_SEAL_KEY = crypto.createHmac('sha256', RELAY_SECRET).update('sinuschat-relay-seal-v1').digest()
+
+function relaySeal(text, aad) {
+  const iv = crypto.randomBytes(12)
+  const cipher = crypto.createCipheriv('aes-256-gcm', RELAY_SEAL_KEY, iv)
+  cipher.setAAD(Buffer.from(aad, 'utf8'))
+  const body = Buffer.concat([cipher.update(Buffer.from(text, 'utf8')), cipher.final()])
+  return Buffer.concat([iv, body, cipher.getAuthTag()]).toString('base64')
+}
+
+function relayOpen(sealed, aad) {
+  const raw = Buffer.from(String(sealed).trim(), 'base64')
+  if (raw.length < 28) throw new Error('relay: za krótka odpowiedź')
+  const decipher = crypto.createDecipheriv('aes-256-gcm', RELAY_SEAL_KEY, raw.subarray(0, 12))
+  decipher.setAAD(Buffer.from(aad, 'utf8'))
+  decipher.setAuthTag(raw.subarray(raw.length - 16))
+  return Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()])
+}
+
 function turnCredential(username) {
   return crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64')
 }
@@ -80,7 +99,7 @@ function signRs256(data, privateKey) {
 }
 
 module.exports = {
-  relayHmacHex,
+  relayHmacHex, relaySeal, relayOpen,
   sha256, sha256Hex, randomHex, randomBase64Url, randomUuid, proofHmacHex, uploadHmacHex,
   turnCredential, sameHex, secretEquals, hashAccessKey, accessKeyMatches, keyFingerprint,
   leadingZeroBits, ed25519Verify, signRs256

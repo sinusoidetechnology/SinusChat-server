@@ -3,9 +3,9 @@
 "use strict";
 
 const { db } = require("../db");
-const { DAY_MS, directMember, groupAllows, isGroupId, isParticipant, memberCount, membership, otherMemberHashes, sendToAll } = require("../common");
+const { DAY_MS, directMember, groupAllows, isGroupId, memberCount, membership, otherMemberHashes, sendToAll } = require("../common");
 const { requireAuth } = require("./auth");
-const { removeMember } = require("./groups");
+const { dissolveIfNoAdmin, removeMember } = require("./groups");
 const { isOnlineNow, presenceOf } = require("./presence");
 
 const MAX_TTL_MS = 365 * DAY_MS;
@@ -83,10 +83,11 @@ function conversationRoutes(app) {
       return { ok: true };
     }
 
-    const wasMember = await isParticipant(convId, myHash);
+    const was = await membership(convId, myHash);
     await removeMember(convId, myHash);
     await db.query("DELETE FROM messages WHERE conversation_id=$1 AND recipient_hash=$2", [convId, myHash]);
-    if (!wasMember) return { ok: true };
+    if (!was) return { ok: true };
+    if (was.is_admin && (await dissolveIfNoAdmin(convId))) return { ok: true };
 
     if ((await memberCount(convId)) === 0) {
       await db.query("DELETE FROM messages WHERE conversation_id=$1", [convId]);

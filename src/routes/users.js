@@ -199,6 +199,10 @@ async function deleteUserData(hash) {
     const { rows } = await db.query("SELECT avatar_url FROM users WHERE email_hash=$1", [hash]);
     avatarUrl = rows[0]?.avatar_url || null;
   } catch (_) {}
+  const adminOf = await db
+    .query("SELECT conversation_id FROM conversation_participants WHERE user_hash=$1 AND is_admin", [hash])
+    .then((r) => r.rows.map((x) => x.conversation_id))
+    .catch(() => []);
   const client = await db.connect();
   const remove = (sql) => client.query(sql, [hash]);
   try {
@@ -219,6 +223,10 @@ async function deleteUserData(hash) {
     await remove("DELETE FROM users WHERE email_hash=$1");
     await client.query("COMMIT");
     purgeAvatarFile(hash, avatarUrl);
+    const { dissolveIfNoAdmin } = require("./groups");
+    for (const groupId of adminOf) {
+      await dissolveIfNoAdmin(groupId).catch((e) => console.warn("[ACCOUNT] grupa bez administratora:", scrubLog(e.message)));
+    }
   } catch (e) {
     try {
       await client.query("ROLLBACK");

@@ -11,7 +11,6 @@ const {
   isGroupBanned,
   isHash,
   isKnownContact,
-  isParticipant,
   knownContact,
   memberCount,
   memberHashes,
@@ -68,6 +67,28 @@ async function removeMember(groupId, userHash) {
   await db.query("DELETE FROM conversation_participants WHERE conversation_id=$1 AND user_hash=$2", member);
   await db.query("DELETE FROM conversation_meta WHERE conversation_id=$1 AND user_hash=$2", member);
   await gcallDropMember(groupId, userHash);
+}
+
+async function deleteGroupRows(groupId) {
+  await db.query("DELETE FROM conversation_participants WHERE conversation_id=$1", [groupId]);
+  await db.query("DELETE FROM conversation_meta WHERE conversation_id=$1", [groupId]);
+  await db.query("DELETE FROM messages WHERE conversation_id=$1", [groupId]);
+  await db.query("DELETE FROM group_bans WHERE group_id=$1", [groupId]).catch(() => {});
+  await db.query("DELETE FROM groups WHERE id=$1", [groupId]);
+  await db.query("DELETE FROM conversations WHERE id=$1", [groupId]);
+}
+
+async function dissolveIfNoAdmin(groupId) {
+  const { rows } = await db.query("SELECT user_hash, is_admin FROM conversation_participants WHERE conversation_id=$1", [groupId]);
+  if (!rows.length || rows.some((r) => r.is_admin)) return false;
+  const { rows: found } = await db.query("SELECT avatar_url FROM groups WHERE id=$1", [groupId]);
+  const members = rows.map((r) => r.user_hash);
+  for (const hash of members) await gcallDropMember(groupId, hash).catch(() => {});
+  await deleteGroupRows(groupId);
+  sendToAll(members, { type: "group_deleted", groupId, reason: "no_admin" });
+  const avatar = found[0]?.avatar_url;
+  if (avatar) removeGroupAvatar(avatar).catch(() => {});
+  return true;
 }
 
 function groupFieldsRefusal({ name, description, avatarColor }) {
@@ -185,9 +206,15 @@ function groupRoutes(app) {
     const myHash = req.auth.sub;
     const { groupId } = req.params;
     const me = await membership(groupId, myHash);
-    if (!me) return reply.code(403).send(NOT_MEMBER);
+    if (!me) {
+      if (!(await fetchGroup(groupId))) return reply.code(404).send({ error: "Grupa została usunięta", code: "group_deleted" });
+      const { rows: banned } = await db
+        .query("SELECT 1 FROM group_bans WHERE group_id=$1 AND user_hash=$2", [groupId, myHash])
+        .catch(() => ({ rows: [] }));
+      return reply.code(403).send(banned.length ? { ...NOT_MEMBER, code: "kicked" } : NOT_MEMBER);
+    }
     const group = await fetchGroup(groupId);
-    if (!group) return reply.code(404).send({ error: "Nie znaleziono" });
+    if (!group) return reply.code(404).send({ error: "Grupa została usunięta", code: "group_deleted" });
     touchGroupDay(groupId);
 
     const { rows: members } = await db.query(
@@ -349,12 +376,15 @@ function groupRoutes(app) {
   app.post("/api/groups/:groupId/leave", { preHandler: requireAuth }, async (req) => {
     const myHash = req.auth.sub;
     const { groupId } = req.params;
-    if (!(await isParticipant(groupId, myHash))) return { ok: true };
+    const me = await membership(groupId, myHash);
+    if (!me) return { ok: true };
     await removeMember(groupId, myHash);
 
     const remaining = await memberHashes(groupId);
     sendToAll(remaining, { type: "group_member_left", groupId, userHash: myHash, silent: req.body?.silent === true });
-    if (!remaining.length) {
+    if (remaining.length && me.is_admin) {
+      await dissolveIfNoAdmin(groupId);
+    } else if (!remaining.length) {
       await db.query("DELETE FROM groups WHERE id=$1", [groupId]);
       await db.query("DELETE FROM conversations WHERE id=$1", [groupId]);
       await db.query("DELETE FROM conversation_meta WHERE conversation_id=$1", [groupId]);
@@ -476,4 +506,4 @@ function groupRoutes(app) {
   });
 }
 
-module.exports = { groupRoutes, removeMember };
+module.exports = { groupRoutes, removeMember, dissolveIfNoAdmin };
