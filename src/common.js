@@ -2,7 +2,6 @@
 
 "use strict";
 
-const { bt, tagMap } = require("./blocks");
 const { accessKeyMatches } = require("./crypto");
 const { db } = require("./db");
 
@@ -183,7 +182,7 @@ function onWsPong(ws, data) {
   const done = seq > 0 ? ws.probes.filter((p) => p.seq <= seq) : ws.probes;
   ws.probes = seq > 0 ? ws.probes.filter((p) => p.seq > seq) : [];
   if (!ws.probes.length) probingSockets.delete(ws);
-  for (const p of done) if (p.onOk) runProbe(p.onOk);
+  for (const p of done) if (p.onOk) runProbe(p.onOk, ws.rxAck === true);
 }
 
 // Wszystkie niepotwierdzone ramki gniazda wracają do kolejki (wake=true budzi też telefon).
@@ -337,36 +336,18 @@ async function canUseConversation(conversationId, userHash) {
   return directMember(conversationId, userHash) || isParticipant(conversationId, userHash);
 }
 
-async function isBlockedBy(blockerHash, blockedHash) {
-  if (!blockerHash || !blockedHash) return false;
-  try {
-    const { rows } = await db.query("SELECT 1 FROM blocked_users WHERE blocker_hash=$1 AND blocked_hash=$2 LIMIT 1", [bt(blockerHash), bt(blockedHash)]);
-    return rows.length > 0;
-  } catch (_) {
-    return false;
-  }
+async function isBlockedBy() {
+  return false;
 }
 
 // Odbiorcy bez tych, którzy zablokowali nadawcę.
-async function withoutBlockers(recipients, senderHash) {
-  if (!recipients.length) return recipients;
-  const byTag = tagMap(recipients);
-  const { rows } = await db
-    .query("SELECT blocker_hash FROM blocked_users WHERE blocked_hash=$1 AND blocker_hash = ANY($2::text[])", [bt(senderHash), [...byTag.keys()]])
-    .catch(() => ({ rows: [] }));
-  const blockers = new Set(rows.map((r) => byTag.get(r.blocker_hash)));
-  return recipients.filter((h) => !blockers.has(h));
+async function withoutBlockers(recipients) {
+  return recipients;
 }
 
 // Konta z listy, które blockerHash sam zablokował.
-async function blockedAmong(blockerHash, hashes) {
-  if (!hashes.length) return new Set();
-  const byTag = tagMap(hashes);
-  const { rows } = await db.query("SELECT blocked_hash FROM blocked_users WHERE blocker_hash=$1 AND blocked_hash = ANY($2::varchar[])", [
-    bt(blockerHash),
-    [...byTag.keys()],
-  ]);
-  return new Set(rows.map((r) => byTag.get(r.blocked_hash)));
+async function blockedAmong() {
+  return new Set();
 }
 
 async function isGroupBanned(groupId, userHash) {

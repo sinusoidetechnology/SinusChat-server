@@ -38,7 +38,7 @@ const GCALL_KEEPALIVES = new Set(["gcall_signal", "gcall_ping"]);
 // auth_ok niesie czas startu serwera (klient po restarcie wie, że ma dociągnąć kolejkę)
 // oraz listę możliwości serwera.
 const SERVER_BOOT = Date.now();
-const SERVER_CAPS = ["group_sealed"];
+const SERVER_CAPS = ["group_sealed", "login_lock"];
 
 async function authenticate(session, token) {
   session.authorizing = true;
@@ -105,6 +105,10 @@ async function handleAuth(session, msg) {
   const caps = Array.isArray(msg.caps) ? msg.caps : [];
   socket.callAckSupported = caps.includes("call_ack");
   socket.gcallAckSupported = caps.includes("gcall_ack");
+  socket.rxAck = caps.includes("rx_ack");
+  if (caps.includes("call_sealed")) {
+    db.query("UPDATE users SET call_sealed=true WHERE email_hash=$1 AND call_sealed IS NOT TRUE", [userHash]).catch(() => {});
+  }
   if (caps.includes("call_e2e")) {
     db.query("UPDATE users SET call_e2e=true WHERE email_hash=$1 AND call_e2e IS NOT TRUE", [userHash]).catch(() => {});
   }
@@ -160,6 +164,8 @@ async function handleTyping({ userHash }, msg) {
 }
 
 const wsConnByIp = new Map();
+const WS_OPEN_MAX = Math.max(100, Number(process.env.WS_OPEN_MAX) || 20000);
+let wsOpen = 0;
 
 function ackCallOffer(userHash, msg) {
   const offer = pendingCallOffers.get(userHash);
@@ -218,6 +224,7 @@ function createFloodGuard() {
 }
 
 function releaseIpSlot(ip) {
+  wsOpen = Math.max(0, wsOpen - 1);
   const remaining = (wsConnByIp.get(ip) || 1) - 1;
   if (remaining <= 0) wsConnByIp.delete(ip);
   else wsConnByIp.set(ip, remaining);
@@ -227,13 +234,14 @@ async function wsRoutes(app) {
   app.get("/ws", { websocket: true }, (socket, req) => {
     const ip = clientIp(req) || "unknown";
     const connectionsFromIp = wsConnByIp.get(ip) || 0;
-    if (connectionsFromIp >= WS_CONN_PER_IP) {
+    if (connectionsFromIp >= WS_CONN_PER_IP || wsOpen >= WS_OPEN_MAX) {
       try {
         socket.close(1013, "Za dużo połączeń");
       } catch (_) {}
       return;
     }
     wsConnByIp.set(ip, connectionsFromIp + 1);
+    wsOpen += 1;
     socket.openedAt = Date.now();
 
     const session = { socket, userHash: null, authorizing: false, authTimer: null };

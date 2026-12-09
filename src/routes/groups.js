@@ -159,6 +159,7 @@ async function invitableMembers(members, myHash, accessKeys) {
 
 function groupRoutes(app) {
   app.post("/api/groups/create", { preHandler: requireAuth, config: perHour(GROUPS_CREATED_HOURLY) }, async (req, reply) => {
+    if (req.body) return reply.code(426).send({ error: "Zaktualizuj aplikację, żeby korzystać z grup", code: "update_required" });
     const myHash = req.auth.sub;
     const { name, description, members, avatarColor, avatarUrl, aks } = req.body || {};
     if (!name || !Array.isArray(members) || !members.length) {
@@ -186,7 +187,7 @@ function groupRoutes(app) {
               VALUES($1,$2,$3,$4,$5::text,$6,$7,$8))
        INSERT INTO conversation_participants(conversation_id,user_hash,is_admin)
        SELECT $1, member, member = $5 FROM unnest($9::varchar[]) AS member`,
-      [groupId, name, groupDescription, color, myHash, Date.now(), groupAvatar, kind, allMembers],
+      [groupId, name, groupDescription, color, myHash, 0, groupAvatar, kind, allMembers],
     );
     touchGroupDay(groupId);
 
@@ -309,7 +310,7 @@ function groupRoutes(app) {
     if (rows[0]?.created_by === userHash) return reply.code(400).send({ error: "Nie można wyrzucić twórcy" });
 
     await removeMember(groupId, userHash);
-    await db.query("INSERT INTO group_bans(group_id,user_hash,created_at) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", [groupId, userHash, Date.now()]).catch(() => {});
+    await db.query("INSERT INTO group_bans(group_id,user_hash,created_at) VALUES($1,$2,0) ON CONFLICT DO NOTHING", [groupId, userHash]).catch(() => {});
 
     sendToUser(userHash, { type: "group_kicked", groupId });
     sendToAll(await memberHashes(groupId), { type: "group_member_removed", groupId, removed: userHash });
@@ -469,6 +470,7 @@ function groupRoutes(app) {
   });
 
   app.post("/api/group-invite/join", { preHandler: requireAuth, config: perHour(20) }, async (req, reply) => {
+    if (req.body) return reply.code(426).send({ error: "Zaktualizuj aplikację, żeby korzystać z grup", code: "update_required" });
     const myHash = req.auth.sub;
     const group = await findGroupByInvite(String(req.body?.code || ""));
     if (!group) return reply.code(404).send(LINK_BROKEN);

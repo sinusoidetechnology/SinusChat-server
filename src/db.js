@@ -26,8 +26,19 @@ async function ensureSchema() {
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS ntfy_topic        varchar(64)`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS push_mode         varchar(8) DEFAULT 'ntfy'`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token         text`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS webpush_endpoint  text`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS webpush_p256dh    text`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS webpush_auth      text`,
+    `CREATE TABLE IF NOT EXISTS server_keys (name varchar(64) PRIMARY KEY, value text NOT NULL)`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS active_device_id  varchar(128)`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS call_e2e          boolean DEFAULT false`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS call_sealed       boolean DEFAULT false`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS kem_public_key    text`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS kem_sig           text`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS kem_pq_sig        text`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS dsa_public_key    text`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS dsa_sig           text`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS dsa_bind          text`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_heartbeat_ms bigint DEFAULT 0`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_ms      bigint DEFAULT 0`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_scheduled_at bigint`,
@@ -87,6 +98,11 @@ async function ensureSchema() {
        use_count   integer     NOT NULL DEFAULT 0
      )`,
     `CREATE INDEX IF NOT EXISTS idx_contact_invites_owner ON contact_invites (owner_hash, kind)`,
+    `ALTER TABLE contact_invites ALTER COLUMN code TYPE varchar(80)`,
+    `ALTER TABLE contact_invites ALTER COLUMN owner_hash DROP NOT NULL`,
+    `ALTER TABLE contact_invites ADD COLUMN IF NOT EXISTS owner_enc text`,
+    `ALTER TABLE contact_invites ADD COLUMN IF NOT EXISTS owner_tag char(64)`,
+    `CREATE INDEX IF NOT EXISTS idx_contact_invites_tag ON contact_invites (owner_tag, kind)`,
     `ALTER TABLE groups ADD COLUMN IF NOT EXISTS kind              varchar(16)`,
     `ALTER TABLE groups ADD COLUMN IF NOT EXISTS invite_code       varchar(48)`,
     `ALTER TABLE groups ADD COLUMN IF NOT EXISTS invite_created_at bigint`,
@@ -164,6 +180,76 @@ async function ensureSchema() {
        bytes bigint   NOT NULL,
        PRIMARY KEY (tag, day)
      )`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS token_gen varchar(32)`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_color_enc text`,
+    `UPDATE contact_invites SET used_by=NULL, used_at=CASE WHEN used_at IS NULL THEN NULL ELSE 1 END, use_count=0, created_at=0
+      WHERE used_by IS NOT NULL OR use_count <> 0 OR created_at <> 0`,
+    `UPDATE contact_invites SET expires_at = CEIL(expires_at / 86400000.0)::bigint * 86400000
+      WHERE expires_at IS NOT NULL AND expires_at % 86400000 <> 0`,
+    `UPDATE signal_keys SET updated_at=0 WHERE updated_at <> 0`,
+    `UPDATE users SET last_active_day = (EXTRACT(epoch FROM date_trunc('month', to_timestamp(last_active_day::bigint * 86400) AT TIME ZONE 'UTC')) / 86400)::integer
+      WHERE last_active_day IS NOT NULL AND last_active_day <> (EXTRACT(epoch FROM date_trunc('month', to_timestamp(last_active_day::bigint * 86400) AT TIME ZONE 'UTC')) / 86400)::integer`,
+  `CREATE TABLE IF NOT EXISTS g2_groups (
+     id              varchar(40) PRIMARY KEY,
+     kind            varchar(16) NOT NULL,
+     perms           jsonb       NOT NULL,
+     seq             integer     NOT NULL DEFAULT 0,
+     member_count    integer     NOT NULL DEFAULT 0,
+     last_active_day integer
+   )`,
+  `CREATE TABLE IF NOT EXISTS g2_members (
+     group_id   varchar(40) NOT NULL,
+     member_id  char(64)    NOT NULL,
+     member_key varchar(64) NOT NULL,
+     role       smallint    NOT NULL DEFAULT 0,
+     PRIMARY KEY (group_id, member_id)
+   )`,
+  `CREATE TABLE IF NOT EXISTS g2_bans (
+     group_id  varchar(40) NOT NULL,
+     member_id char(64)    NOT NULL,
+     PRIMARY KEY (group_id, member_id)
+   )`,
+  `CREATE TABLE IF NOT EXISTS g2_invites (
+     group_id    varchar(40) NOT NULL,
+     secret_hash char(64)    NOT NULL,
+     once        boolean     NOT NULL DEFAULT false,
+     PRIMARY KEY (group_id, secret_hash)
+   )`,
+  `CREATE TABLE IF NOT EXISTS g2_log (
+     group_id varchar(40) NOT NULL,
+     seq      integer     NOT NULL,
+     author   char(64)    NOT NULL,
+     op       text        NOT NULL,
+     enc      bytea,
+     sig      varchar(100) NOT NULL,
+     PRIMARY KEY (group_id, seq)
+   )`,
+    `ALTER TABLE g2_members ALTER COLUMN member_key TYPE text`,
+    `ALTER TABLE g2_log ALTER COLUMN sig TYPE text`,
+    `DELETE FROM g2_log WHERE group_id IN (SELECT group_id FROM g2_members WHERE position('.' in member_key) = 0)`,
+    `DELETE FROM g2_invites WHERE group_id IN (SELECT group_id FROM g2_members WHERE position('.' in member_key) = 0)`,
+    `DELETE FROM g2_bans WHERE group_id IN (SELECT group_id FROM g2_members WHERE position('.' in member_key) = 0)`,
+    `DELETE FROM g2_groups WHERE id IN (SELECT group_id FROM g2_members WHERE position('.' in member_key) = 0)`,
+    `DELETE FROM g2_members WHERE group_id IN (SELECT group_id FROM g2_members WHERE position('.' in member_key) = 0)`,
+    `CREATE TABLE IF NOT EXISTS group_vaults (
+       id          char(64) PRIMARY KEY,
+       blob        bytea    NOT NULL,
+       updated_day integer  NOT NULL
+     )`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS login_pq_key text`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS login_lock varchar(64)`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS login_lock_days smallint`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS login_request_at bigint`,
+    `UPDATE users SET key_updated_at = 0, avatar_updated_at = 0
+      WHERE COALESCE(key_updated_at,0) <> 0 OR COALESCE(avatar_updated_at,0) <> 0`,
+    `ALTER TABLE users ALTER COLUMN created_at SET DEFAULT 0`,
+    `UPDATE users SET created_at = 0 WHERE created_at IS DISTINCT FROM 0`,
+    `UPDATE groups SET created_at = 0 WHERE created_at IS DISTINCT FROM 0`,
+    `UPDATE group_bans SET created_at = 0 WHERE created_at <> 0`,
+    `ALTER TABLE conversation_participants ALTER COLUMN joined_at DROP DEFAULT`,
+    `UPDATE conversation_participants SET joined_at = NULL WHERE joined_at IS NOT NULL`,
+    `ALTER TABLE conversations ALTER COLUMN created_at DROP DEFAULT`,
+    `UPDATE conversations SET created_at = NULL WHERE created_at IS NOT NULL`,
   ];
   let failed = 0;
   for (const sql of stmts) {
@@ -184,4 +270,31 @@ async function ensureSchema() {
   }
 }
 
-module.exports = { db, ensureSchema };
+async function dropOldGroups() {
+  try {
+    const { rows } = await db.query("SELECT 1 FROM server_flags WHERE name='groups_v1_dropped'");
+    if (rows.length) return;
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("DELETE FROM messages WHERE left(conversation_id, 2) = 'g_'");
+      await client.query("DELETE FROM conversation_participants WHERE left(conversation_id, 2) = 'g_'");
+      await client.query("DELETE FROM conversation_meta WHERE left(conversation_id, 2) = 'g_'");
+      await client.query("DELETE FROM conversations WHERE left(id, 2) = 'g_'");
+      await client.query("DELETE FROM group_bans");
+      const { rowCount } = await client.query("DELETE FROM groups");
+      await client.query("INSERT INTO server_flags(name) VALUES('groups_v1_dropped') ON CONFLICT DO NOTHING");
+      await client.query("COMMIT");
+      console.log("[GROUPS] usunięto stare grupy:", rowCount);
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    console.error("[GROUPS] usuwanie starych grup nieudane:", scrubLog(e.message));
+  }
+}
+
+module.exports = { db, dropOldGroups, ensureSchema };

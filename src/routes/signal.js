@@ -94,7 +94,7 @@ function signalRoutes(app) {
            signed_prekey_id=EXCLUDED.signed_prekey_id, signed_prekey=EXCLUDED.signed_prekey,
            signed_prekey_sig=EXCLUDED.signed_prekey_sig, kyber_prekey_id=EXCLUDED.kyber_prekey_id,
            kyber_prekey=EXCLUDED.kyber_prekey, kyber_prekey_sig=EXCLUDED.kyber_prekey_sig,
-           updated_at=EXCLUDED.updated_at`,
+           updated_at=0`,
         [myHash, current, regId, b.signedPreKey.id, b.signedPreKey.pub, b.signedPreKey.sig, b.kyberPreKey.id, b.kyberPreKey.pub, b.kyberPreKey.sig, Date.now()],
       );
       if (b.replacePreKeys === true) await client.query("DELETE FROM signal_prekeys WHERE user_hash=$1", [myHash]);

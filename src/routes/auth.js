@@ -5,7 +5,7 @@
 const jwt = require("jsonwebtoken");
 
 const { AUTH_PROOF_SECRET, JWT_SECRET } = require("../config");
-const { ed25519Verify, leadingZeroBits, proofHmacHex, randomHex, sameHex, sha256, sha256Hex } = require("../crypto");
+const { ed25519Verify, mldsaVerify, leadingZeroBits, proofHmacHex, randomHex, sameHex, sha256, sha256Hex } = require("../crypto");
 const { db } = require("../db");
 const { b64ok, isHash, perHour, perMinute, rememberBounded } = require("../common");
 
@@ -18,8 +18,8 @@ const ANON_PENDING_MAX_TRACKED = 20000;
 const AUTH_PROOF_TTL_MS = 900 * 1000;
 const BOOTED_AT = Date.now();
 
-function signToken(sub, deviceId) {
-  return jwt.sign({ sub, deviceId }, JWT_SECRET, { algorithm: "HS256", expiresIn: "30d" });
+function signToken(sub, deviceId, gen) {
+  return jwt.sign(gen ? { sub, deviceId, gen } : { sub, deviceId }, JWT_SECRET, { algorithm: "HS256", expiresIn: "30d" });
 }
 const TOKEN_GRACE_MS = 90 * 24 * 3600 * 1000;
 
@@ -35,13 +35,14 @@ function verifyToken(token) {
 
 // Konto mogło zostać usunięte i założone od nowa pod tym samym hashem: stary token nic już nie znaczy.
 function tokenOutlivedAccount(payload, account) {
-  return (Number(payload.iat) + 1) * 1000 < Number(account.created_at);
+  if (account.token_gen) return payload.gen !== account.token_gen;
+  return false;
 }
 
 async function verifyActiveDevice(token) {
   const payload = verifyToken(token);
   if (!payload) return null;
-  const { rows } = await db.query("SELECT active_device_id, created_at FROM users WHERE email_hash=$1", [payload.sub]);
+  const { rows } = await db.query("SELECT active_device_id, token_gen FROM users WHERE email_hash=$1", [payload.sub]);
   if (!rows.length || tokenOutlivedAccount(payload, rows[0])) return null;
   const active = rows[0].active_device_id;
   if (!payload.deviceId) return active ? { kicked: true } : payload;
@@ -110,7 +111,7 @@ setInterval(() => {
 
 function authRoutes(app) {
   app.post("/api/token/refresh", { preHandler: requireAuth, config: perHour(30) }, async (req) => {
-    return { token: signToken(req.auth.sub, req.auth.deviceId) };
+    return { token: signToken(req.auth.sub, req.auth.deviceId, req.auth.gen) };
   });
 
   app.post("/api/auth/verify", { config: perMinute(20) }, async (req, reply) => {
@@ -185,10 +186,13 @@ function authRoutes(app) {
 
   app.post("/api/anon/register", { config: perHour(5) }, async (req, reply) => {
     if (!AUTH_PROOF_SECRET) return reply.code(503).send({ error: "Chwilowo niedostępne" });
-    const { accountHash, loginKey, challenge, nonce } = req.body || {};
+    const { accountHash, loginKey, loginPqKey, challenge, nonce } = req.body || {};
     const hash = String(accountHash || "");
     if (!isHash(hash)) return reply.code(400).send({ error: "Nieprawidłowe dane" });
     if (!b64ok(loginKey, 60) || Buffer.from(String(loginKey), "base64").length !== 32) {
+      return reply.code(400).send({ error: "Nieprawidłowe dane" });
+    }
+    if (!b64ok(loginPqKey, 2700) || Buffer.from(String(loginPqKey), "base64").length !== 1952) {
       return reply.code(400).send({ error: "Nieprawidłowe dane" });
     }
     const exp = anonChallenges.get(String(challenge || ""));
@@ -202,7 +206,7 @@ function authRoutes(app) {
     }
     const { rows } = await db.query("SELECT 1 FROM users WHERE email_hash=$1", [hash]);
     if (rows.length) return reply.code(409).send({ error: "Konto już istnieje", code: "exists" });
-    rememberBounded(anonPending, hash, { loginKey: String(loginKey), exp: Date.now() + AUTH_PROOF_TTL_MS }, ANON_PENDING_MAX_TRACKED);
+    rememberBounded(anonPending, hash, { loginKey: String(loginKey), loginPqKey: String(loginPqKey), exp: Date.now() + AUTH_PROOF_TTL_MS }, ANON_PENDING_MAX_TRACKED);
     return issueAuthProof(hash, "anon");
   });
 
@@ -216,16 +220,47 @@ function authRoutes(app) {
 
   app.post("/api/anon/login", { config: perMinute(10) }, async (req, reply) => {
     if (!AUTH_PROOF_SECRET) return reply.code(503).send({ error: "Chwilowo niedostępne" });
-    const { accountHash, challenge, signature } = req.body || {};
+    const { accountHash, challenge, signature, pqSignature } = req.body || {};
     const hash = String(accountHash || "");
     const ch = loginChallenges.get(String(challenge || ""));
     loginChallenges.delete(String(challenge || ""));
     const deny = () => reply.code(401).send({ error: "Nie udało się zalogować", code: "login_failed" });
     if (!ch || ch.exp < Date.now() || ch.hash !== hash) return deny();
-    const { rows } = await db.query("SELECT login_key FROM users WHERE email_hash=$1 AND account_kind='anon'", [hash]);
+    const { rows } = await db.query("SELECT login_key, login_pq_key FROM users WHERE email_hash=$1 AND account_kind='anon'", [hash]);
     if (!rows.length || !rows[0].login_key) return deny();
-    if (!ed25519Verify(rows[0].login_key, `SinusChat login v1|${hash}|${challenge}`, signature)) return deny();
+    const text = `SinusChat login v1|${hash}|${challenge}`;
+    if (!ed25519Verify(rows[0].login_key, text, signature)) return deny();
+    if (!rows[0].login_pq_key) return reply.code(401).send({ error: "Nie udało się zalogować", code: "pq_key_missing" });
+    if (!mldsaVerify(rows[0].login_pq_key, text, pqSignature)) return deny();
     return issueAuthProof(hash, "anon");
+  });
+
+  app.get("/api/anon/pq-key", { preHandler: requireAuth, config: perMinute(20) }, async (req) => {
+    const { rows } = await db.query("SELECT account_kind, login_pq_key FROM users WHERE email_hash=$1", [req.auth.sub]);
+    const anon = rows[0]?.account_kind === "anon";
+    return { anon, present: !anon || !!rows[0]?.login_pq_key };
+  });
+
+  app.post("/api/anon/pq-key", { preHandler: requireAuth, config: perHour(10) }, async (req, reply) => {
+    const hash = req.auth.sub;
+    const { loginPqKey, pqSignature, signature } = req.body || {};
+    if (!b64ok(loginPqKey, 2700) || Buffer.from(String(loginPqKey), "base64").length !== 1952) {
+      return reply.code(400).send({ error: "Nieprawidłowe dane" });
+    }
+    if (!mldsaVerify(String(loginPqKey), `SinusChat login pq bind v1|${hash}`, pqSignature)) {
+      return reply.code(400).send({ error: "Nieprawidłowy podpis", code: "bad_signature" });
+    }
+    const { rows } = await db.query("SELECT account_kind, login_key, login_pq_key FROM users WHERE email_hash=$1", [hash]);
+    if (!rows.length || rows[0].account_kind !== "anon") return reply.code(404).send({ error: "Brak konta" });
+    if (!rows[0].login_key || !ed25519Verify(rows[0].login_key, `SinusChat login pq bind v1|${hash}|${loginPqKey}`, signature)) {
+      return reply.code(400).send({ error: "Nieprawidłowy podpis", code: "bad_signature" });
+    }
+    if (rows[0].login_pq_key) {
+      if (rows[0].login_pq_key === String(loginPqKey)) return { ok: true };
+      return reply.code(409).send({ error: "Klucz już zapisany", code: "exists" });
+    }
+    await db.query("UPDATE users SET login_pq_key=$2 WHERE email_hash=$1 AND login_pq_key IS NULL AND account_kind='anon'", [hash, String(loginPqKey)]);
+    return { ok: true };
   });
 }
 

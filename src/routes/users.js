@@ -2,9 +2,8 @@
 
 "use strict";
 
-const { bt } = require("../blocks");
 const { REQUIRE_AUTH_PROOF } = require("../config");
-const { accessKeyMatches, hashAccessKey, sameHex, sha256Hex } = require("../crypto");
+const { accessKeyMatches, ed25519Verify, hashAccessKey, mldsaVerify, randomHex, sameHex, sha256Hex } = require("../crypto");
 const { db } = require("../db");
 const {
   b64ok,
@@ -18,6 +17,7 @@ const {
   kickSocket,
   knownContact,
   lookupAllowed,
+  perHour,
   searchAllowed,
   sendToUser,
   sharesGroup,
@@ -36,6 +36,7 @@ const {
   signToken,
   verifyActiveDevice,
 } = require("./auth");
+const { checkLoginLock, finishLoginRequest, lockDaysOf } = require("./loginlock");
 const { forgetPresence, isOnlineNow, presenceOf } = require("./presence");
 const { ensureUserNtfyTopic, forgetPushState, wakeUser } = require("./push");
 const { announceKeyChange, currentKeyOf, dropSignalKeys, signalCapable } = require("./signal");
@@ -55,9 +56,18 @@ const ACCOUNT_HASH_COLUMNS = [
 const MAX_AUTO_DELETE_SEC = 100 * 365 * 24 * 3600;
 const ACCESS_KEY_BYTES = 16;
 const NOT_FOUND = { error: "Nie znaleziono" };
+const KEM_PUBLIC_BYTES = 1568;
+const KEM_PUBLIC_MAX_B64 = 2200;
+const KEM_SIG_MAX_B64 = 120;
+const DSA_PUBLIC_BYTES = 1952;
+const DSA_PUBLIC_MAX_B64 = 2700;
+const DSA_SIG_BYTES = 3309;
+const DSA_SIG_MAX_B64 = 4500;
+
 const PROFILE_COLUMNS = `email_hash, display_name, avatar_url, avatar_color, avatar_updated_at, e2e_public_key,
   key_updated_at, chat_privacy_mode, activity_hidden, email_block, block_new, last_heartbeat_ms, last_seen_ms,
-  ua_hash, profile_key_wrap, call_e2e, account_kind`;
+  ua_hash, profile_key_wrap, call_e2e, call_sealed, account_kind, avatar_color_enc, kem_public_key, kem_sig,
+  kem_pq_sig, dsa_public_key, dsa_sig, dsa_bind`;
 
 function profileFieldsRefusal({ e2ePublicKey, avatarColor }) {
   if (e2ePublicKey != null && !b64ok(e2ePublicKey, MAX_PUBLIC_KEY_CHARS)) return "Nieprawidłowy klucz publiczny";
@@ -99,7 +109,7 @@ async function announceGroupMove(oldHash, newHash) {
   }
 }
 
-async function moveAccount(client, oldHash, newHash) {
+async function moveAccount(client, oldHash, newHash, finish) {
   try {
     const { rows } = await client.query("SELECT 1 FROM users WHERE email_hash=$1", [newHash]);
     if (rows.length) return false;
@@ -108,10 +118,6 @@ async function moveAccount(client, oldHash, newHash) {
 
     await client.query("BEGIN");
     for (const [table, column] of ACCOUNT_HASH_COLUMNS) await move(table, column);
-    // Blokady są zapisane jako tagi HMAC (zob. src/blocks.js), więc przenosi się tag, nie hash.
-    for (const column of ["blocker_hash", "blocked_hash"]) {
-      await client.query(`UPDATE blocked_users SET ${column}=$1 WHERE ${column}=$2`, [bt(newHash), bt(oldHash)]);
-    }
     await withSavepoint(client, "bans", () => move("group_bans", "user_hash"));
     await withSavepoint(client, "signal", async () => {
       await move("signal_prekeys", "user_hash");
@@ -131,6 +137,7 @@ async function moveAccount(client, oldHash, newHash) {
       );
       await client.query("DELETE FROM account_moves WHERE old_hash=$1", [newHash]);
     });
+    if (finish) await finish(client);
     await client.query("COMMIT");
     return true;
   } catch (e) {
@@ -210,7 +217,6 @@ async function deleteUserData(hash) {
     await remove("DELETE FROM messages WHERE sender_hash=$1 OR recipient_hash=$1");
     await remove("DELETE FROM conversation_meta WHERE user_hash=$1");
     await remove("DELETE FROM conversation_participants WHERE user_hash=$1");
-    await client.query("DELETE FROM blocked_users WHERE blocker_hash=$1 OR blocked_hash=$1", [bt(hash)]);
     await releaseOwnedGroups(client, hash);
     await withSavepoint(client, "reports", () => remove("DELETE FROM bug_reports WHERE user_hash=$1"));
     await withSavepoint(client, "invites", () => remove("DELETE FROM contact_invites WHERE owner_hash=$1"));
@@ -269,7 +275,7 @@ async function purgeInactiveAccounts() {
       `SELECT email_hash FROM users
         WHERE COALESCE(auto_delete_after_sec,0) > 0
           AND last_active_day IS NOT NULL
-          AND (last_active_day::bigint + 1) * 86400000 <= $1::bigint - auto_delete_after_sec * 1000`,
+          AND (last_active_day::bigint + 32) * 86400000 <= $1::bigint - auto_delete_after_sec * 1000`,
       [Date.now()],
     );
     const removed = await deleteAccounts(rows, "nieużywanego");
@@ -336,11 +342,6 @@ async function resolveAccountClaim(hash, existing, kind, proof) {
   return null;
 }
 
-async function unblockUser(myHash, hash) {
-  await db.query("DELETE FROM blocked_users WHERE blocker_hash=$1 AND blocked_hash=$2", [bt(myHash), bt(hash)]);
-  sendToUser(hash, { type: "unblocked", by: myHash });
-}
-
 function userRoutes(app) {
   app.post("/api/register", async (req, reply) => {
     const { emailHash, displayName, e2ePublicKey, keyUpdatedAt, avatarUrl, avatarColor, avatarUpdatedAt, deviceId, authProof } = req.body || {};
@@ -372,16 +373,21 @@ function userRoutes(app) {
     const accountKind = proofKind || existingKind || "email";
     const refusal = await resolveAccountClaim(emailHash, existingKind, accountKind, authProof);
     if (refusal) return reply.code(401).send(refusal);
+    if (existingKind && accountKind === "email") {
+      const locked = await checkLoginLock(emailHash, req.body);
+      if (locked) return reply.code(locked.status).send(locked.body);
+    }
 
     const oldKey = e2ePublicKey ? await currentKeyOf(emailHash) : null;
     const anon = accountKind === "anon" ? anonPending.get(emailHash) : null;
 
-    const { rowCount } = await db.query(
+    const { rowCount, rows: registered } = await db.query(
       `
       INSERT INTO users(email_hash, display_name, e2e_public_key, key_updated_at, avatar_color, avatar_url,
-                        avatar_updated_at, auto_delete_after_sec, account_kind, login_key, active_device_id)
-      VALUES($1,COALESCE($2,''),$3,$4,COALESCE($6,'#5288C1'),$5,COALESCE($7,0),$8,$9,$10,$11)
+                        avatar_updated_at, auto_delete_after_sec, account_kind, login_key, active_device_id, token_gen, login_pq_key)
+      VALUES($1,COALESCE($2,''),$3,$4,COALESCE($6,'#5288C1'),$5,COALESCE($7,0),$8,$9,$10,$11,$12,$13)
       ON CONFLICT(email_hash) DO UPDATE SET
+        token_gen         = COALESCE(users.token_gen, EXCLUDED.token_gen),
         display_name      = COALESCE($2, users.display_name),
         e2e_public_key    = COALESCE(EXCLUDED.e2e_public_key, users.e2e_public_key),
         key_updated_at    = COALESCE(EXCLUDED.key_updated_at, users.key_updated_at),
@@ -389,20 +395,35 @@ function userRoutes(app) {
         avatar_url        = COALESCE(EXCLUDED.avatar_url, users.avatar_url),
         avatar_updated_at = GREATEST(COALESCE(EXCLUDED.avatar_updated_at,0),
                                      COALESCE(users.avatar_updated_at,0)),
-        active_device_id  = COALESCE(EXCLUDED.active_device_id, users.active_device_id)
-      WHERE COALESCE(users.account_kind, 'email') = EXCLUDED.account_kind`,
+        active_device_id  = COALESCE(EXCLUDED.active_device_id, users.active_device_id),
+        kem_public_key    = CASE WHEN EXCLUDED.e2e_public_key IS DISTINCT FROM users.e2e_public_key
+                                  AND EXCLUDED.e2e_public_key IS NOT NULL THEN NULL ELSE users.kem_public_key END,
+        kem_sig           = CASE WHEN EXCLUDED.e2e_public_key IS DISTINCT FROM users.e2e_public_key
+                                  AND EXCLUDED.e2e_public_key IS NOT NULL THEN NULL ELSE users.kem_sig END,
+        kem_pq_sig = CASE WHEN EXCLUDED.e2e_public_key IS DISTINCT FROM users.e2e_public_key
+                                  AND EXCLUDED.e2e_public_key IS NOT NULL THEN NULL ELSE users.kem_pq_sig END,
+        dsa_public_key = CASE WHEN EXCLUDED.e2e_public_key IS DISTINCT FROM users.e2e_public_key
+                                  AND EXCLUDED.e2e_public_key IS NOT NULL THEN NULL ELSE users.dsa_public_key END,
+        dsa_sig = CASE WHEN EXCLUDED.e2e_public_key IS DISTINCT FROM users.e2e_public_key
+                                  AND EXCLUDED.e2e_public_key IS NOT NULL THEN NULL ELSE users.dsa_sig END,
+        dsa_bind = CASE WHEN EXCLUDED.e2e_public_key IS DISTINCT FROM users.e2e_public_key
+                                  AND EXCLUDED.e2e_public_key IS NOT NULL THEN NULL ELSE users.dsa_bind END
+      WHERE COALESCE(users.account_kind, 'email') = EXCLUDED.account_kind
+      RETURNING token_gen`,
       [
         emailHash,
         displayName || null,
         e2ePublicKey || null,
-        keyUpdatedAt || null,
+        null,
         cleanUserAvatarUrl(avatarUrl) || null,
         avatarColor || null,
-        avatarUpdatedAt || null,
+        null,
         accountKind === "anon" ? ANON_DEFAULT_IDLE_SEC : EMAIL_DEFAULT_IDLE_SEC,
         accountKind,
         anon?.loginKey || null,
         deviceId || null,
+        randomHex(16),
+        anon?.loginPqKey || null,
       ],
     );
     if (!rowCount) return reply.code(409).send({ error: "Konto właśnie się zmieniło, spróbuj ponownie" });
@@ -418,14 +439,16 @@ function userRoutes(app) {
       }
       wakeUser(emailHash, "kicked").catch(() => {});
     }
-    const token = signToken(emailHash, deviceId || null);
+    const token = signToken(emailHash, deviceId || null, registered[0]?.token_gen);
+    await finishLoginRequest(emailHash);
+    const loginLockDays = await lockDaysOf(emailHash);
     const ntfyTopic = await ensureUserNtfyTopic(emailHash);
     let autoDeleteAfterSec = null;
     try {
       const { rows } = await db.query("SELECT auto_delete_after_sec FROM users WHERE email_hash=$1", [emailHash]);
       if (rows.length) autoDeleteAfterSec = Number(rows[0].auto_delete_after_sec || 0);
     } catch (_) {}
-    return { token, userHash: emailHash, ntfyTopic, autoDeleteAfterSec };
+    return { token, userHash: emailHash, ntfyTopic, autoDeleteAfterSec, loginLockDays };
   });
 
   app.get("/api/user/:hash", async (req, reply) => {
@@ -482,6 +505,7 @@ function userRoutes(app) {
     user.is_online = isOnlineNow(hash) && !hidePresence;
     user.signal = (await signalCapable([hash])).has(hash);
     user.call_e2e = user.call_e2e === true;
+    user.call_sealed = user.call_sealed === true;
     user.server_now_ms = Date.now();
     return user;
   });
@@ -502,7 +526,34 @@ function userRoutes(app) {
       blockNew,
       profileKeyWrap,
       accessKey,
+      avatarColorEnc,
+      kemPublicKey,
+      kemSig,
+      kemPqSig,
+      dsaPublicKey,
+      dsaSig,
+      dsaBind,
     } = req.body || {};
+    if (kemPqSig != null && (kemPublicKey == null || !b64ok(kemPqSig, DSA_SIG_MAX_B64) ||
+        Buffer.from(kemPqSig, "base64").length !== DSA_SIG_BYTES)) {
+      return reply.code(400).send({ error: "Nieprawidłowy podpis" });
+    }
+    if (dsaPublicKey != null || dsaSig != null || dsaBind != null) {
+      if (!b64ok(dsaPublicKey, DSA_PUBLIC_MAX_B64) || !b64ok(dsaSig, KEM_SIG_MAX_B64) || !b64ok(dsaBind, DSA_SIG_MAX_B64) ||
+          Buffer.from(dsaPublicKey, "base64").length !== DSA_PUBLIC_BYTES ||
+          Buffer.from(dsaBind, "base64").length !== DSA_SIG_BYTES) {
+        return reply.code(400).send({ error: "Nieprawidłowy klucz" });
+      }
+    }
+    if (kemPublicKey != null || kemSig != null) {
+      if (!b64ok(kemPublicKey, KEM_PUBLIC_MAX_B64) || !b64ok(kemSig, KEM_SIG_MAX_B64) ||
+          Buffer.from(kemPublicKey, "base64").length !== KEM_PUBLIC_BYTES) {
+        return reply.code(400).send({ error: "Nieprawidłowy klucz" });
+      }
+    }
+    if (avatarColorEnc != null && (typeof avatarColorEnc !== "string" || avatarColorEnc.length > 300 || !avatarColorEnc.startsWith("p1:"))) {
+      return reply.code(400).send({ error: "Nieprawidłowy kolor" });
+    }
     if (displayName != null && (typeof displayName !== "string" || displayName.length > 1024)) {
       return reply.code(400).send({ error: "Nieprawidłowa nazwa" });
     }
@@ -528,22 +579,37 @@ function userRoutes(app) {
          key_updated_at    = COALESCE($9::bigint, key_updated_at),
          email_block       = COALESCE($11, email_block),
          auto_delete_after_sec = COALESCE($12::bigint, auto_delete_after_sec),
-         block_new         = COALESCE($13, block_new)
+         block_new         = COALESCE($13, block_new),
+         avatar_color_enc  = COALESCE($14, avatar_color_enc),
+         kem_public_key    = CASE WHEN $8::text IS DISTINCT FROM e2e_public_key AND $8::text IS NOT NULL AND $15::text IS NULL THEN NULL ELSE COALESCE($15, kem_public_key) END,
+         kem_sig           = CASE WHEN $8::text IS DISTINCT FROM e2e_public_key AND $8::text IS NOT NULL AND $15::text IS NULL THEN NULL ELSE COALESCE($16, kem_sig) END,
+         kem_pq_sig        = CASE WHEN $8::text IS DISTINCT FROM e2e_public_key AND $8::text IS NOT NULL AND $15::text IS NULL THEN NULL
+                                  WHEN $15::text IS NOT NULL THEN $17 ELSE kem_pq_sig END,
+         dsa_public_key    = CASE WHEN $8::text IS DISTINCT FROM e2e_public_key AND $8::text IS NOT NULL AND $18::text IS NULL THEN NULL ELSE COALESCE($18, dsa_public_key) END,
+         dsa_sig           = CASE WHEN $8::text IS DISTINCT FROM e2e_public_key AND $8::text IS NOT NULL AND $18::text IS NULL THEN NULL ELSE COALESCE($19, dsa_sig) END,
+         dsa_bind          = CASE WHEN $8::text IS DISTINCT FROM e2e_public_key AND $8::text IS NOT NULL AND $18::text IS NULL THEN NULL ELSE COALESCE($20, dsa_bind) END
        WHERE email_hash=$1`,
       [
         myHash,
         displayName ?? null,
         newAvatar,
         chatPrivacyMode ?? null,
-        avatarColor ?? null,
+        avatarColorEnc ? "#5288C1" : avatarColor ?? null,
         clearAvatar,
-        avatarUpdatedAt ?? null,
+        null,
         e2ePublicKey ?? null,
-        keyUpdatedAt ?? null,
+        null,
         activityHidden ?? null,
         emailBlock ?? null,
         parseAutoDeleteSec(autoDeleteAfterSec),
         typeof blockNew === "boolean" ? blockNew : null,
+        avatarColorEnc ?? null,
+        kemPublicKey ?? null,
+        kemSig ?? null,
+        kemPqSig ?? null,
+        dsaPublicKey ?? null,
+        dsaSig ?? null,
+        dsaBind ?? null,
       ],
     );
 
@@ -605,7 +671,61 @@ function userRoutes(app) {
       } catch (_) {}
     }
     announceGroupMove(oldHash, newHash).catch(() => {});
-    return { ok: true, token: signToken(newHash, req.auth.deviceId || null), userHash: newHash };
+    const moved = await db.query("SELECT token_gen FROM users WHERE email_hash=$1", [newHash]).catch(() => ({ rows: [] }));
+    return { ok: true, token: signToken(newHash, req.auth.deviceId || null, moved.rows[0]?.token_gen), userHash: newHash };
+  });
+
+  app.post("/api/user/to-key", { preHandler: requireAuth, config: perHour(5) }, async (req, reply) => {
+    const oldHash = req.auth.sub;
+    const { newHash, loginKey, loginPqKey, signature, pqSignature, emailProof } = req.body || {};
+    if ((await accountKindOf(oldHash)) !== "email") {
+      return reply.code(409).send({ error: "Konto bez e-maila", code: "anon_account" });
+    }
+    if (!isHash(newHash) || newHash === oldHash) return reply.code(400).send({ error: "Nieprawidłowe dane" });
+    if (!b64ok(loginKey, 60) || Buffer.from(String(loginKey), "base64").length !== 32) {
+      return reply.code(400).send({ error: "Nieprawidłowe dane" });
+    }
+    if (!b64ok(loginPqKey, 2700) || Buffer.from(String(loginPqKey), "base64").length !== 1952) {
+      return reply.code(400).send({ error: "Nieprawidłowe dane" });
+    }
+    if (authProofKind(emailProof, oldHash) !== "email") {
+      return reply.code(401).send({ error: "Wymagane potwierdzenie adresu e-mail", code: "email_verification_required" });
+    }
+    const text = `SinusChat to key v1|${oldHash}|${newHash}`;
+    if (!ed25519Verify(String(loginKey), text, signature) || !mldsaVerify(String(loginPqKey), text, pqSignature)) {
+      return reply.code(400).send({ error: "Nieprawidłowy podpis", code: "bad_signature" });
+    }
+
+    const client = await db.connect();
+    try {
+      const moved = await moveAccount(client, oldHash, newHash, (c) =>
+        c.query(
+          `UPDATE users SET account_kind='anon', login_key=$2, login_pq_key=$3, login_lock=NULL, login_lock_days=NULL,
+                            login_request_at=NULL, email_block=false
+            WHERE email_hash=$1`,
+          [newHash, String(loginKey), String(loginPqKey)],
+        ),
+      );
+      if (!moved) return reply.code(409).send({ error: "Konto już istnieje", code: "exists" });
+    } catch (e) {
+      console.error("[ACCOUNT] przejście na klucz nieudane:", scrubLog(e.message));
+      return reply.code(500).send({ error: "Przejście na klucz nie powiodło się" });
+    } finally {
+      client.release();
+    }
+
+    forgetPresence(oldHash);
+    forgetPushState(oldHash);
+    const oldSocket = connections.get(oldHash);
+    if (oldSocket) {
+      connections.delete(oldHash);
+      try {
+        oldSocket.close();
+      } catch (_) {}
+    }
+    announceGroupMove(oldHash, newHash).catch(() => {});
+    const after = await db.query("SELECT token_gen FROM users WHERE email_hash=$1", [newHash]).catch(() => ({ rows: [] }));
+    return { ok: true, token: signToken(newHash, req.auth.deviceId || null, after.rows[0]?.token_gen), userHash: newHash };
   });
 
   app.post("/api/user/delete-account", { preHandler: requireAuth }, async (req, reply) => {
@@ -651,21 +771,12 @@ function userRoutes(app) {
     const myHash = req.auth.sub;
     const { blockedHash, block } = req.body || {};
     if (!isHash(blockedHash)) return reply.code(400).send({ error: "Brak blockedHash" });
-    if (block) {
-      await db.query("INSERT INTO blocked_users(blocker_hash,blocked_hash,blocked_at) VALUES($1,$2,NULL) ON CONFLICT DO NOTHING", [
-        bt(myHash),
-        bt(blockedHash),
-      ]);
-    } else {
-      await unblockUser(myHash, blockedHash);
-    }
     return { ok: true, blocked: !!block };
   });
 
   app.post("/api/user/unblock", { preHandler: requireAuth }, async (req, reply) => {
     const hash = req.body?.unblockedHash || req.body?.blockedHash;
     if (!isHash(hash)) return reply.code(400).send({ error: "Brak hasha" });
-    await unblockUser(req.auth.sub, hash);
     return { ok: true, blocked: false };
   });
 

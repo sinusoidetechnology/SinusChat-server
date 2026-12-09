@@ -3,7 +3,7 @@
 "use strict";
 
 const { TURN_HOST } = require("../config");
-const { turnCredential } = require("../crypto");
+const { turnCredential, randomBase64Url } = require("../crypto");
 const { db } = require("../db");
 const {
   canUseConversation,
@@ -311,7 +311,7 @@ function callRoutes(app) {
   app.get("/api/turn-credentials", { preHandler: requireAuth }, async (req) => {
     const ttl = 3600;
     const ts = Math.floor(Date.now() / 1000) + ttl;
-    const username = `${ts}:${req.auth.sub}`;
+    const username = `${ts}:${randomBase64Url(12)}`;
     return {
       urls: [`stun:${TURN_HOST}:3478`, `turn:${TURN_HOST}:3478?transport=udp`, `turn:${TURN_HOST}:3478?transport=tcp`, `turns:${TURN_HOST}:5349?transport=tcp`],
       username,

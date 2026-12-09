@@ -31,13 +31,13 @@
 
 const { PORT, HOST } = require("./src/config");
 const { buildApp } = require("./src/app");
-const { migrateBlockTags } = require("./src/blocks");
-const { db, ensureSchema } = require("./src/db");
+const { dropBlocks } = require("./src/blocks");
+const { db, dropOldGroups, ensureSchema } = require("./src/db");
 const { startJobs } = require("./src/jobs");
 
 const app = buildApp();
 
-const schemaReady = ensureSchema().then(migrateBlockTags);
+const schemaReady = ensureSchema().then(dropBlocks).then(dropOldGroups);
 startJobs(schemaReady);
 
 schemaReady.finally(() => {
@@ -57,6 +57,19 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
     shuttingDown = true;
     console.log(`${signal} received, shutting down`);
     setTimeout(() => process.exit(1), 10_000).unref();
+    const sockets = [...(app.websocketServer?.clients || [])];
+    for (const ws of sockets) {
+      try {
+        ws.close(1012, "restart");
+      } catch (_) {}
+    }
+    setTimeout(() => {
+      for (const ws of sockets) {
+        try {
+          ws.terminate();
+        } catch (_) {}
+      }
+    }, 1500).unref();
     app
       .close()
       .then(() => db.end())

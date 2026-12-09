@@ -152,11 +152,15 @@ CREATE TABLE public.users (
     chat_privacy_mode boolean DEFAULT false,
     last_heartbeat_ms bigint DEFAULT 0,
     last_seen_ms bigint DEFAULT 0,
-    created_at bigint DEFAULT (EXTRACT(epoch FROM now()) * (1000)::numeric),
+    created_at bigint DEFAULT 0,
     avatar_color character varying(7) DEFAULT '#5288C1'::character varying,
     ntfy_topic character varying(64),
     avatar_updated_at bigint DEFAULT 0,
     active_device_id character varying(64),
+    token_gen character varying(32),
+    login_lock character varying(64),
+    login_lock_days smallint,
+    login_request_at bigint,
     activity_hidden boolean DEFAULT false,
     email_block boolean DEFAULT false,
     deletion_scheduled_at bigint,
@@ -169,7 +173,14 @@ CREATE TABLE public.users (
     ua_hash text,
     profile_key_wrap text,
     block_new boolean DEFAULT false,
-    call_e2e boolean DEFAULT false
+    call_e2e boolean DEFAULT false,
+    call_sealed boolean DEFAULT false,
+    kem_public_key text,
+    kem_sig text,
+    kem_pq_sig text,
+    dsa_public_key text,
+    dsa_sig text,
+    dsa_bind text
 );
 
 CREATE SEQUENCE public.users_id_seq

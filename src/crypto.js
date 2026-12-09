@@ -94,6 +94,35 @@ function ed25519Verify(pubB64, message, sigB64) {
   } catch (_) { return false }
 }
 
+const MLDSA65_SPKI = Buffer.from('308207b2300b0609608648016503040312038207a100', 'hex')
+const MLDSA65_PUB_BYTES = 1952
+const MLDSA65_SIG_BYTES = 3309
+
+function mldsaVerify(pubB64, message, sigB64) {
+  try {
+    const raw = Buffer.from(String(pubB64), 'base64')
+    const sig = Buffer.from(String(sigB64), 'base64')
+    if (raw.length !== MLDSA65_PUB_BYTES || sig.length !== MLDSA65_SIG_BYTES) return false
+    const key = crypto.createPublicKey({ key: Buffer.concat([MLDSA65_SPKI, raw]), format: 'der', type: 'spki' })
+    return crypto.verify(null, Buffer.from(message, 'utf8'), key, sig)
+  } catch (_) { return false }
+}
+
+function hybridKeyOk(keyStr) {
+  const parts = String(keyStr || '').split('.')
+  if (parts.length !== 2) return false
+  try {
+    return Buffer.from(parts[0], 'base64').length === 32 && Buffer.from(parts[1], 'base64').length === MLDSA65_PUB_BYTES
+  } catch (_) { return false }
+}
+
+function hybridVerify(keyStr, message, sigStr) {
+  const k = String(keyStr || '').split('.')
+  const s = String(sigStr || '').split('.')
+  if (k.length !== 2 || s.length !== 2) return false
+  return ed25519Verify(k[0], message, s[0]) && mldsaVerify(k[1], message, s[1])
+}
+
 function signRs256(data, privateKey) {
   return crypto.sign('RSA-SHA256', Buffer.from(data), privateKey).toString('base64url')
 }
@@ -102,5 +131,5 @@ module.exports = {
   relayHmacHex, relaySeal, relayOpen,
   sha256, sha256Hex, randomHex, randomBase64Url, randomUuid, proofHmacHex, uploadHmacHex,
   turnCredential, sameHex, secretEquals, hashAccessKey, accessKeyMatches, keyFingerprint,
-  leadingZeroBits, ed25519Verify, signRs256
+  leadingZeroBits, ed25519Verify, mldsaVerify, hybridKeyOk, hybridVerify, signRs256
 }

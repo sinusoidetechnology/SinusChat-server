@@ -37,8 +37,13 @@ function isOnlineNow(hash) {
   const p = presence.get(hash);
   return !!p && p.hb > 0 && Date.now() - p.hb < ONLINE_WINDOW_MS;
 }
+function monthStartDay() {
+  const now = new Date();
+  return Math.floor(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 86400000);
+}
+
 async function touchActiveDay(hash) {
-  const d = todayNumber();
+  const d = monthStartDay();
   if (activeDayWritten.get(hash) === d) return;
   activeDayWritten.set(hash, d);
   if (activeDayWritten.size > 200000) activeDayWritten.clear();

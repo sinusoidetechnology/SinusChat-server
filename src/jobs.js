@@ -2,6 +2,9 @@
 
 "use strict";
 
+const { purgeIdleG2Groups } = require("./routes/g2");
+const { purgeIdleVaults } = require("./routes/vault");
+
 const fs = require("fs/promises");
 
 const { db } = require("./db");
@@ -45,6 +48,9 @@ async function cleanupMessagesAndGroups() {
     `,
       [groupCutoffDay],
     );
+    const idleG2 = await purgeIdleG2Groups(548);
+    if (idleG2 > 0) console.log("[cleanup] Usunięto nieaktywnych grup:", idleG2);
+    await purgeIdleVaults(548);
   } catch (e) {
     console.error("[cleanup]", scrubLog(e.message));
   }

@@ -45,7 +45,7 @@ const MESSAGE_ID_RE = /^[A-Za-z0-9_~.-]{1,100}$/;
 const KIND_RE = /^[a-z0-9_]{1,32}$/;
 // Sealed sender wysłany z urgent:false — w kolejce jako osobny rodzaj, klientowi oddawany jako "sealed".
 const QUIET_SEALED = "sealed_q";
-const SERVER_ONLY_KINDS = new Set(["expiry_notice", "sealed", QUIET_SEALED]);
+const SERVER_ONLY_KINDS = new Set(["expiry_notice", "sealed", QUIET_SEALED, "login_request"]);
 const MAX_NOTIFIED_AUTHORS = 50;
 const MAX_ONLY_RECIPIENTS = 500;
 const PENDING_MAX_ROWS = 2000;
@@ -56,8 +56,19 @@ const PENDING_REST_WAKE_MS = 1_000;
 // Wiadomości pobrane przez /api/messages/pending?confirm=1 bez potwierdzenia w /api/messages/received
 // w tym czasie wracają do kolejki.
 const PENDING_LEASE_MS = 60_000;
-const EPHEMERAL_MAX_B64 = 8 * 1024;
+const EPHEMERAL_MAX_B64 = 16 * 1024;
 const SEALED_PER_MINUTE = 600;
+const STRANGER_PER_HOUR = 60;
+const SEALED_SHORT_TTL_MAX = 300;
+const PLAIN_DIRECT_UNTIL = 0;
+const SEALED_PQ_VERSION = 2;
+const isPqEnvelope = (b64) => typeof b64 === "string" && Buffer.from(b64.slice(0, 4), "base64")[0] === SEALED_PQ_VERSION;
+const SEALED_MULTI_PER_MINUTE = 120;
+const MULTI_MAX_RECIPIENTS = 1000;
+const MULTI_ENV_MAX_B64 = 4096;
+const MULTI_MARK = 0x4d;
+const MULTI_EPH_MAX = 30;
+const MULTI_EPH_MAX_B64 = 128 * 1024;
 const ACK_IDS_MAX = 500;
 const ACK_ID_MAX_CHARS = 110;
 
@@ -90,9 +101,10 @@ async function deliverRows(targets, frame, wakeKind, now, isGroup) {
     };
     const onOk = isGroup
       ? null
-      : async () => {
+      : async (rxAck) => {
           await marked;
-          await db.query("DELETE FROM messages WHERE id=$1 AND delivered_at IS NOT NULL", [id]);
+          if (rxAck) leasePending(recipient, [id], Date.now());
+          else await db.query("DELETE FROM messages WHERE id=$1 AND delivered_at IS NOT NULL", [id]);
         };
     if (sendConfirmed(recipient, frame, onLost, onOk)) live.push(id);
     else if (wakeKind) wakeUser(recipient, wakeKind).catch(() => {});
@@ -128,8 +140,16 @@ setInterval(async () => {
     }
     if (!lease.size) pendingLeases.delete(user);
     if (!stale.length) continue;
-    console.warn(`[DELIVERY] niepotwierdzone pobranie, ${stale.length} wiadomości wraca do kolejki`);
-    await db.query("UPDATE messages SET delivered_at=NULL WHERE recipient_hash=$1 AND id = ANY($2::varchar[])", [user, stale]).catch(() => {});
+    const { rows } = await db
+      .query("UPDATE messages SET delivered_at=NULL WHERE recipient_hash=$1 AND id = ANY($2::varchar[]) AND delivered_at IS NOT NULL RETURNING kind", [
+        user,
+        stale,
+      ])
+      .catch(() => ({ rows: [] }));
+    if (!rows.length) continue;
+    console.warn(`[DELIVERY] niepotwierdzony odbiór, ${rows.length} wiadomości wraca do kolejki`);
+    const content = rows.some((r) => CONTENT_KINDS.has(r.kind) || r.kind === "sealed");
+    wakeUser(user, content ? "msg" : "quiet").catch(() => {});
   }
 }, 10_000).unref();
 
@@ -307,7 +327,8 @@ async function relayDirectAck(fromHash, conversationId, deliveredUpTo, readUpTo)
     deliveredUpTo: delivered || undefined,
     readUpTo: read || undefined,
   };
-  if (sendConfirmed(other, frame, queue)) return;
+  if (sendConfirmed(other, frame, Date.now() > PLAIN_DIRECT_UNTIL ? () => {} : queue)) return;
+  if (Date.now() > PLAIN_DIRECT_UNTIL) return;
   await queue();
 }
 
@@ -447,6 +468,9 @@ function messageRoutes(app) {
       return reply.code(400).send({ error: "Nieprawidłowy rodzaj wiadomości" });
     }
     if (!isGroup && !isHash(recipientHash)) return reply.code(400).send({ error: "Brak recipientHash" });
+    if (now > PLAIN_DIRECT_UNTIL) {
+      return reply.code(426).send({ error: "Zaktualizuj aplikację", code: "update_required" });
+    }
 
     const refusal = isGroup ? await groupSendRefusal(conversationId, myHash, kind, recipientHash) : await directSendRefusal(conversationId, myHash, recipientHash);
     if (refusal) return reply.code(refusal.status).send(refusal.body);
@@ -502,18 +526,23 @@ function messageRoutes(app) {
     ) {
       return reply.code(400).send({ error: "Brak danych" });
     }
+    if (!isPqEnvelope(payloadB64)) return reply.code(426).send({ error: "Zaktualizuj aplikację", code: "pq_required" });
 
-    let { rows } = await db.query("SELECT ua_hash, e2e_public_key FROM users WHERE email_hash=$1", [to]);
+    let { rows } = await db.query("SELECT ua_hash, e2e_public_key, block_new FROM users WHERE email_hash=$1", [to]);
     if (!rows.length) {
       const moved = await db.query("SELECT new_hash FROM account_moves WHERE old_hash=$1", [to]).catch(() => ({ rows: [] }));
       if (moved.rows[0]?.new_hash) {
         to = moved.rows[0].new_hash.trim();
-        ({ rows } = await db.query("SELECT ua_hash, e2e_public_key FROM users WHERE email_hash=$1", [to]));
+        ({ rows } = await db.query("SELECT ua_hash, e2e_public_key, block_new FROM users WHERE email_hash=$1", [to]));
       }
     }
+    if (!rows.length) return reply.code(401).send({ error: "Brak dostępu", code: "no_access" });
     const expectedKey = rows[0]?.ua_hash;
-    if (!expectedKey || !sameHex(expectedKey, hashAccessKey(ak))) {
-      return reply.code(401).send({ error: "Brak dostępu", code: "no_access" });
+    const keyOk = !!expectedKey && ak !== "" && sameHex(expectedKey, hashAccessKey(ak));
+    if (!keyOk) {
+      const stranger = (req.body.stranger === true || !expectedKey) && rows[0].block_new !== true && req.body.eph !== true;
+      if (!stranger) return reply.code(401).send({ error: "Brak dostępu", code: "no_access" });
+      if (!spendBudget("st:" + to, 1, STRANGER_PER_HOUR)) return reply.code(429).send({ error: "Za dużo wiadomości" });
     }
     const publicKey = rows[0]?.e2e_public_key;
     if (typeof ik === "string" && publicKey && keyFingerprint(publicKey) !== ik) {
@@ -545,7 +574,94 @@ function messageRoutes(app) {
 
     const frame = { type: "message", kind: "sealed", id: rowId, payloadB64, createdAt: now };
     const live = await deliverRow(to, rowId, frame, quiet ? "quiet" : "msg", now);
+    const ttl = Number(req.body.ttl);
+    if (Number.isInteger(ttl) && ttl >= 5 && ttl <= SEALED_SHORT_TTL_MAX) {
+      setTimeout(() => {
+        db.query("DELETE FROM messages WHERE id=$1 AND recipient_hash=$2", [rowId, to]).catch(() => {});
+      }, ttl * 1000).unref();
+    }
     return { ok: true, messageId: id, deliveredLive: live, createdAt: now };
+  });
+
+  app.post("/api/sealed/multi", { config: perMinute(SEALED_MULTI_PER_MINUTE) }, async (req, reply) => {
+    const { id, bodyB64, recipients } = req.body || {};
+    if (
+      typeof id !== "string" ||
+      !MESSAGE_ID_RE.test(id) ||
+      !b64ok(bodyB64, SEALED_MAX_B64) ||
+      !Array.isArray(recipients) ||
+      !recipients.length ||
+      recipients.length > MULTI_MAX_RECIPIENTS
+    ) {
+      return reply.code(400).send({ error: "Brak danych" });
+    }
+    const body = Buffer.from(bodyB64, "base64");
+    const quiet = req.body.urgent === false;
+    const ephemeral = req.body.eph === true;
+    if (ephemeral && (bodyB64.length > MULTI_EPH_MAX_B64 || recipients.length > MULTI_EPH_MAX)) {
+      return reply.code(413).send({ error: "Wiadomość za duża" });
+    }
+    const now = Date.now();
+    const results = [];
+    for (const r of recipients) {
+      let to = r?.to;
+      if (typeof to !== "string" || !isHash(to) || typeof r.ak !== "string" || r.ak.length > 64 || !b64ok(r.env, MULTI_ENV_MAX_B64)) {
+        results.push({ to, code: "bad" });
+        continue;
+      }
+      if (!isPqEnvelope(r.env)) {
+        results.push({ to, code: "pq_required" });
+        continue;
+      }
+      let { rows } = await db.query("SELECT ua_hash, e2e_public_key FROM users WHERE email_hash=$1", [to]);
+      if (!rows.length) {
+        const moved = await db.query("SELECT new_hash FROM account_moves WHERE old_hash=$1", [to]).catch(() => ({ rows: [] }));
+        if (moved.rows[0]?.new_hash) {
+          to = moved.rows[0].new_hash.trim();
+          ({ rows } = await db.query("SELECT ua_hash, e2e_public_key FROM users WHERE email_hash=$1", [to]));
+        }
+      }
+      const expectedKey = rows[0]?.ua_hash;
+      if (!expectedKey || !sameHex(expectedKey, hashAccessKey(r.ak))) {
+        results.push({ to: r.to, code: "no_access" });
+        continue;
+      }
+      if (typeof r.ik === "string" && rows[0]?.e2e_public_key && keyFingerprint(rows[0].e2e_public_key) !== r.ik) {
+        results.push({ to: r.to, code: "stale_key" });
+        continue;
+      }
+      if (sealedFlood(to) || !spendBudget("r:" + to, body.length, SEALED_BUDGET_BYTES)) {
+        results.push({ to: r.to, code: "limited" });
+        continue;
+      }
+      if (ephemeral) {
+        const env = Buffer.from(r.env, "base64");
+        const head = Buffer.alloc(5);
+        head[0] = MULTI_MARK;
+        head.writeUInt32BE(env.length, 1);
+        const payload = Buffer.concat([head, env, body]);
+        sendToUser(to, { type: "message", kind: "sealed", eph: true, id: `s_${id}_${to.slice(0, 16)}`, payloadB64: payload.toString("base64"), createdAt: now });
+        results.push({ to: r.to, ok: true });
+        continue;
+      }
+      const env = Buffer.from(r.env, "base64");
+      const head = Buffer.alloc(5);
+      head[0] = MULTI_MARK;
+      head.writeUInt32BE(env.length, 1);
+      const payload = Buffer.concat([head, env, body]);
+      const rowId = `s_${id}_${to.slice(0, 16)}`;
+      const inserted = await db.query(
+        `INSERT INTO messages(id,conversation_id,sender_hash,recipient_hash,kind,payload,created_at)
+         VALUES($1,'',NULL,$2,$5,$3,$4) ON CONFLICT(id) DO NOTHING`,
+        [rowId, to, payload, now, quiet ? QUIET_SEALED : "sealed"],
+      );
+      if (inserted.rowCount) {
+        const frame = { type: "message", kind: "sealed", id: rowId, payloadB64: payload.toString("base64"), createdAt: now };
+        await deliverRow(to, rowId, frame, quiet ? "quiet" : "msg", now);
+      }
+      results.push({ to: r.to, ok: true });
+    }
+    return { ok: true, createdAt: now, results };
   });
 
   app.post("/api/sealed/ack", { preHandler: requireAuth }, async (req) => {
@@ -592,4 +708,4 @@ function messageRoutes(app) {
   });
 }
 
-module.exports = { messageRoutes, MESSAGE_TTL_MS, purgeOldMessages, relayDirectAck };
+module.exports = { deliverRow, messageRoutes, MESSAGE_TTL_MS, purgeOldMessages, relayDirectAck };
